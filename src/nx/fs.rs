@@ -227,7 +227,10 @@ mod tests {
         let root = tmp.path().join("sd");
         fs::create_dir_all(root.join("Map")).unwrap();
         fs::write(tmp.path().join("geheim"), "x").unwrap();
-        assert_eq!(resolve(&root, b"/map/./nieuw.txt\0rest"), Ok(root.join("Map").join("nieuw.txt")));
+        // Op Windows mag de schrijfwijze verschillen; het gaat erom dat het dezelfde map is.
+        let new = resolve(&root, b"/map/./nieuw.txt\0rest").unwrap();
+        assert_eq!(new.parent().unwrap().canonicalize().unwrap(), root.join("Map").canonicalize().unwrap());
+        assert!(new.ends_with("nieuw.txt"));
         for bad in ["/../geheim", "/map/../../geheim", "/c:/x", "/a\\..\\..\\b", "/.. /x"] {
             assert_eq!(resolve(&root, bad.as_bytes()), Err(INVALID), "{bad}");
         }
