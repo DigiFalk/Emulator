@@ -1,10 +1,19 @@
 //! Vergelijkt onze kern met uitvoer van qemu (Cortex-A57). Zie tests/nx/build.py.
 
-use emulator::nx::{cpu::Stop, identify, mem::Memory, Error, Format, Machine};
+use emulator::nx::mem::{Kind, Memory, PAGE, R, W};
+use emulator::nx::{cpu::Stop, identify, input::button, Error, Format, Frame, Host, Machine, Pad};
 use std::sync::atomic::AtomicBool;
 
+struct Text<F>(F);
+
+impl<F: FnMut(&[u8])> Host for Text<F> {
+    fn text(&mut self, bytes: &[u8]) {
+        self.0(bytes)
+    }
+}
+
 fn run(file: &[u8], output: impl FnMut(&[u8])) -> Result<(), Error> {
-    Machine::load_nro(file)?.run(&AtomicBool::new(false), output)
+    Machine::load_nro(file, std::env::temp_dir().join("bestaat-niet"))?.run(&AtomicBool::new(false), &mut Text(output))
 }
 
 #[test]
@@ -33,6 +42,49 @@ fn every_instruction_matches_reference() {
     assert!(wrong.is_empty(), "afwijkende instructies: {wrong:?}");
 }
 
+/// Bedient het testprogramma: na een paar beelden een knop met stick en aanraking, dan afsluiten.
+#[derive(Default)]
+struct Player {
+    text: String,
+    frames: usize,
+    last: Option<Frame>,
+}
+
+impl Host for Player {
+    fn text(&mut self, bytes: &[u8]) {
+        self.text.push_str(std::str::from_utf8(bytes).unwrap());
+    }
+    fn frame(&mut self, frame: Frame) {
+        self.frames += 1;
+        self.last = Some(frame);
+    }
+    fn pad(&mut self) -> Pad {
+        match self.frames {
+            0..3 => Pad::default(),
+            3..6 => Pad { buttons: button::A, left: [1.0, -1.0], touch: Some([640, 360]), ..Pad::default() },
+            _ => Pad { buttons: button::PLUS, ..Pad::default() },
+        }
+    }
+}
+
+/// Echte homebrew met libnx: threads, sloten, wekkers, bestanden, klok, beeld en invoer.
+#[test]
+fn homebrew_runs_with_picture_and_input() {
+    let sd = tempfile::tempdir().unwrap();
+    let mut machine = Machine::load_nro(&std::fs::read("tests/nx/data/demo.nro").unwrap(), sd.path().into()).unwrap();
+    let mut player = Player::default();
+    machine.run(&AtomicBool::new(false), &mut player).unwrap();
+    let expected = "teller 8000\nom de beurt klaar, beurt 0\nwachttijd voorbij ea01\nwekker 0 0\nbestand 'hallo 42'\nbestaat niet 1\nmap bevat map 0\nweg 0\nklok 0 1\ndatum 1735689599 1\nspeelt\nknoppen c0001 stick 32767 -32767 aanraking 640 360\nknoppen 400 stick 0 0\ntot ziens\n";
+    assert_eq!(player.text, expected);
+    let frame = player.last.unwrap();
+    assert_eq!((frame.width, frame.height), (1280, 720));
+    for (x, y) in [(0, 0), (1279, 0), (3, 719), (700, 333), (1279, 719)] {
+        let at = (y * 1280 + x) * 4;
+        assert_eq!(frame.pixels[at..at + 3], [x as u8, y as u8, ((x >> 8) << 4 | y >> 8) as u8], "beeldpunt {x},{y}");
+    }
+    assert_eq!(machine.gaps().collect::<Vec<_>>(), Vec::<&str>::new());
+}
+
 #[test]
 fn broken_files_give_errors() {
     let good = include_bytes!("nx/data/program-O2.nro");
@@ -51,13 +103,41 @@ fn broken_files_give_errors() {
 #[test]
 fn memory_checks_bounds_and_permissions() {
     let mut mem = Memory::default();
-    mem.map(0x1000, vec![7; 16], false);
-    mem.resize(0x2000, 16);
-    assert_eq!(mem.load(0x100F, 1), Ok(7));
-    assert!(mem.load(0x100F, 2).is_err());
+    assert!(mem.map(0x1000, PAGE, Kind::CodeStatic, R));
+    assert!(mem.map(0x2000, PAGE, Kind::Heap, R | W));
+    assert!(!mem.map(0x2000, PAGE, Kind::Heap, R | W), "bezet");
+    assert!(!mem.map(0x8001, PAGE, Kind::Heap, R | W), "scheef");
+    assert_eq!(mem.load(0x1FFF, 2), Ok(0));
+    assert!(mem.load(0x2FFF, 2).is_err());
     assert!(mem.store(0x1000, 4, 0).is_err());
-    assert!(mem.store(0x2008, 8, 1).is_ok());
+    assert!(mem.store(0x1FFE, 4, u128::MAX).is_err());
+    assert_eq!(mem.load(0x2000, 2), Ok(0), "mislukt schrijven laat niets achter");
+    assert!(mem.store(0x2FF8, 8, 1).is_ok());
     assert!(mem.load(u64::MAX, 8).is_err());
+    assert!(mem.bytes(0x2000, u64::MAX).is_err());
+}
+
+#[test]
+fn memory_can_be_shared_and_described() {
+    let mut mem = Memory::default();
+    assert!(mem.map(0x10_0000, 4 * PAGE, Kind::Heap, R | W));
+    let frames = mem.frames(0x10_1000, 2 * PAGE).unwrap();
+    assert!(mem.map_frames(0x8000_0000, &frames, Kind::Shared, R));
+    mem.store(0x10_1FFE, 4, 0x1122_3344).unwrap();
+    assert_eq!(mem.load(0x8000_0FFE, 4), Ok(0x1122_3344));
+
+    let i = mem.query(0x10_2345);
+    assert_eq!((i.addr, i.size, i.kind, i.perm), (0x10_0000, 4 * PAGE, 5, R | W));
+    assert!(mem.protect(0x10_1000, PAGE, R));
+    assert_eq!(mem.query(0x10_1000).size, PAGE);
+    let gap = mem.query(0x4000_0000);
+    assert_eq!((gap.addr, gap.addr + gap.size, gap.kind), (0x10_4000, 0x8000_0000, 0));
+
+    // Teruggegeven geheugen komt leeg terug.
+    mem.unmap(0x8000_0000, 2 * PAGE, false);
+    mem.unmap(0x10_0000, 4 * PAGE, true);
+    assert!(mem.map(0x5000, 4 * PAGE, Kind::Heap, R | W));
+    assert!(mem.bytes(0x5000, 4 * PAGE).unwrap().iter().all(|b| *b == 0));
 }
 
 #[test]

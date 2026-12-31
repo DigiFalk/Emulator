@@ -12,12 +12,26 @@ pub struct EngineOverride {
     pub args: Option<Vec<String>>,
 }
 
+/// Extra map met games: een andere schijf, een netwerkschijf of een map uit de cloud.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    pub path: PathBuf,
+    /// Games eerst naar de eigen schijf kopiëren. Leeg: alleen bij netwerk en cloud.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_first: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Map met daarin `games/`, `bios/` en `engines/`.
     pub root: PathBuf,
     pub fullscreen: bool,
+    /// Hoeveel GB aan gekopieerde games we bewaren.
+    pub cache_gb: u64,
+    pub folders: Vec<Folder>,
+    /// Eigen knopindeling per controller.
+    pub buttons: crate::gamepad::Layouts,
     pub engines: BTreeMap<String, EngineOverride>,
     /// Per game (pad) gekozen engine.
     pub game_engine: BTreeMap<String, String>,
@@ -29,6 +43,9 @@ impl Default for Config {
         Self {
             root: home.join("Emulator"),
             fullscreen: true,
+            cache_gb: 50,
+            folders: Vec::new(),
+            buttons: BTreeMap::new(),
             engines: BTreeMap::new(),
             game_engine: BTreeMap::new(),
         }
@@ -62,8 +79,21 @@ impl Config {
     pub fn games_dir(&self) -> PathBuf {
         self.root.join("games")
     }
+    /// Alle mappen waar games in kunnen staan, de eigen map eerst.
+    pub fn game_folders(&self) -> Vec<Folder> {
+        let own = Folder { path: self.games_dir(), copy_first: None };
+        std::iter::once(own).chain(self.folders.iter().cloned()).collect()
+    }
+    /// Kopieën van games uit het netwerk en de cloud; altijd op de eigen schijf.
+    pub fn cache_dir() -> PathBuf {
+        dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("digifalk-emulator").join("games")
+    }
     pub fn bios_dir(&self) -> PathBuf {
         self.root.join("bios")
+    }
+    /// Map die programma's als de geheugenkaart van de Switch zien.
+    pub fn switch_sd_dir(&self) -> PathBuf {
+        self.root.join("switch-sd")
     }
     pub fn engines_dir(&self) -> PathBuf {
         self.root.join("engines")

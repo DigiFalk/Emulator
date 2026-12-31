@@ -1,0 +1,1047 @@
+//! Het deel van Horizon OS dat programma's zien: threads, sloten, handles en geheugenbeheer.
+//!
+//! Alle threads van het programma draaien om de beurt op één hostthread. Elke kern van de
+//! Switch kiest zijn belangrijkste thread die verder kan, net als op het echte apparaat.
+
+use super::cpu::{Cpu, Stop};
+use super::display::{Display, Frame};
+use super::input::{self, Pad};
+use super::ipc::{self, Message, Reply};
+use super::mem::{self, Fault, Kind, Memory, PAGE, R, W, X};
+use super::services::{self, Service};
+use super::Error;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const PROCESS_ID: u64 = 0x51;
+pub const CLOCK_SOURCE: [u8; 16] = *b"DigiFalkEmulator";
+
+const CODE: u64 = 0x0800_0000;
+const STACK_REGION: (u64, u64) = (0x2_0000_0000, 0x1_0000_0000);
+const ALIAS_REGION: (u64, u64) = (0x4_0000_0000, 0x4_0000_0000);
+const HEAP_REGION: (u64, u64) = (0x8_0000_0000, 0x2_0000_0000);
+const TLS_BASE: u64 = 0xF_0000_0000;
+const MAIN_STACK: u64 = STACK_REGION.0 + 0x10_0000;
+const STACK_SIZE: u64 = 0x10_0000;
+/// Wat een gewoon spel op een Switch krijgt.
+const TOTAL_MEMORY: u64 = 0xCD50_0000;
+const CORES: usize = 3;
+const CORE_MASK: u64 = 0b111;
+const MAX_THREADS: usize = 256;
+
+const CURRENT_THREAD: u32 = 0xFFFF_8000;
+const CURRENT_PROCESS: u32 = 0xFFFF_8001;
+const WAITERS: u32 = 0x4000_0000;
+
+const REFRESH: Duration = Duration::from_nanos(16_666_667);
+const INPUT: Duration = Duration::from_millis(4);
+const SLICE: u64 = 20_000;
+
+mod code {
+    pub const OK: u32 = 0;
+    pub const INVALID_SIZE: u32 = 0xCA01;
+    pub const INVALID_ADDRESS: u32 = 0xCC01;
+    pub const OUT_OF_RESOURCE: u32 = 0xCE01;
+    pub const INVALID_MEMORY_STATE: u32 = 0xD401;
+    pub const INVALID_MEMORY_RANGE: u32 = 0xDC01;
+    pub const INVALID_HANDLE: u32 = 0xE401;
+    pub const INVALID_COMBINATION: u32 = 0xE801;
+    pub const TIMED_OUT: u32 = 0xEA01;
+    pub const CANCELLED: u32 = 0xEC01;
+    pub const OUT_OF_RANGE: u32 = 0xEE01;
+    pub const INVALID_ENUM: u32 = 0xF001;
+    pub const NOT_FOUND: u32 = 0xF201;
+    pub const INVALID_STATE: u32 = 0xFA01;
+}
+
+/// Een sein waar threads op kunnen wachten; blijft aan tot het wordt gewist.
+#[derive(Clone)]
+pub struct Event(Arc<AtomicBool>);
+
+impl Event {
+    pub fn new(on: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(on)))
+    }
+    pub fn set(&self, on: bool) {
+        self.0.store(on, Ordering::Relaxed);
+    }
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Verbinding met een dienst, eventueel als domein met meerdere objecten.
+pub struct Session {
+    service: Service,
+    domain: Option<Vec<Option<Service>>>,
+}
+
+#[derive(Clone)]
+struct ThreadRef {
+    slot: usize,
+    id: u64,
+    /// Staat aan als de thread klaar is.
+    done: Event,
+}
+
+#[derive(Clone)]
+pub enum Object {
+    Thread(#[allow(private_interfaces)] ThreadRef),
+    Event(Event),
+    Session(Arc<Mutex<Session>>),
+    Shared(Arc<Vec<mem::Frame>>),
+    Transfer { addr: u64, size: u64 },
+}
+
+impl Object {
+    fn signal(&self) -> Option<&Event> {
+        match self {
+            Object::Thread(t) => Some(&t.done),
+            Object::Event(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Alles wat de diensten delen.
+pub struct Os {
+    handles: HashMap<u32, Object>,
+    next_handle: u32,
+    pub display: Display,
+    /// Seint dat er een bericht van het systeem klaarstaat.
+    pub messages: Event,
+    queue: VecDeque<u32>,
+    pub sd: PathBuf,
+    pub romfs: Option<Arc<Vec<u8>>>,
+    pub time_page: Arc<Vec<mem::Frame>>,
+    pub input_pages: Arc<Vec<mem::Frame>>,
+    pub styles: u32,
+    pub hold_type: u64,
+    pub exit: bool,
+    pub fatal: Option<u32>,
+    started: Instant,
+    /// Wat het programma vroeg en nog niet bestaat.
+    gaps: BTreeSet<String>,
+}
+
+impl Os {
+    pub fn add(&mut self, object: Object) -> u32 {
+        loop {
+            self.next_handle = if self.next_handle >= 0x3FFF_FFFF { 0x8001 } else { self.next_handle + 1 };
+            if !self.handles.contains_key(&self.next_handle) {
+                self.handles.insert(self.next_handle, object);
+                return self.next_handle;
+            }
+        }
+    }
+    pub fn event(&mut self, event: &Event) -> u32 {
+        self.add(Object::Event(event.clone()))
+    }
+    fn session(&mut self, service: Service) -> u32 {
+        self.add(Object::Session(Arc::new(Mutex::new(Session { service, domain: None }))))
+    }
+    pub fn next_message(&mut self) -> Option<u32> {
+        let message = self.queue.pop_front();
+        self.messages.set(!self.queue.is_empty());
+        message
+    }
+    pub fn missing(&mut self, what: String) {
+        if self.gaps.len() < 200 {
+            self.gaps.insert(what);
+        }
+    }
+    pub fn unix_time() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    }
+    pub fn steady_seconds(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+}
+
+/// Verbinding met de buitenwereld: tekst, beeld en knoppen.
+pub trait Host {
+    fn text(&mut self, _bytes: &[u8]) {}
+    fn frame(&mut self, _frame: Frame) {}
+    fn pad(&mut self) -> Pad {
+        Pad::default()
+    }
+}
+
+enum Wait {
+    Sleep,
+    Objects(Vec<Object>),
+    Lock { addr: u64 },
+    Condition { key: u64, lock: u64 },
+    Address(u64),
+}
+
+enum State {
+    Created,
+    Ready,
+    Waiting { on: Wait, until: Option<Instant> },
+}
+
+struct Thread {
+    cpu: Cpu,
+    this: ThreadRef,
+    state: State,
+    priority: u32,
+    core: usize,
+    mask: u64,
+    last_run: u64,
+    /// Eigen handle, zoals sloten die gebruiken.
+    tag: u32,
+    cancelled: bool,
+}
+
+pub struct Machine {
+    pub mem: Memory,
+    pub instructions: u64,
+    threads: Vec<Option<Thread>>,
+    current: usize,
+    os: Os,
+    core: usize,
+    turn: u64,
+    next_id: u64,
+    heap: u64,
+    next_refresh: Instant,
+    next_input: Instant,
+    samples: u64,
+}
+
+/// Uitkomst van een systeemaanroep voor de thread die hem deed.
+enum Flow {
+    Continue,
+    Switch,
+    Exit,
+}
+
+fn deadline(ns: u64) -> Option<Instant> {
+    if (ns as i64) < 0 { None } else { Instant::now().checked_add(Duration::from_nanos(ns)) }
+}
+
+impl Machine {
+    pub(super) fn new(sd: PathBuf, romfs: Option<Vec<u8>>) -> Self {
+        let mut mem = Memory::default();
+        let cpu = Cpu::default();
+        let now = Instant::now();
+        let time_page = Arc::new(mem.new_frames(1));
+        let input_pages = Arc::new(mem.new_frames(input::PAGES));
+        input::setup(&mut mem, &input_pages);
+        // Gedeelde klok: onze "steady clock" begint bij nul, de rest is verschil met de echte tijd.
+        let mut clock = 0u64.to_le_bytes().to_vec();
+        clock.extend(CLOCK_SOURCE);
+        mem.write_frames(&time_page, 8, &clock);
+        let mut context = Os::unix_time().to_le_bytes().to_vec();
+        context.extend(0u64.to_le_bytes());
+        context.extend(CLOCK_SOURCE);
+        for at in [0x38, 0x80] {
+            mem.write_frames(&time_page, at + 8, &context);
+        }
+        let os = Os {
+            handles: HashMap::new(),
+            next_handle: 0x7FFF,
+            display: Display::default(),
+            messages: Event::new(false),
+            queue: VecDeque::new(),
+            sd,
+            romfs: romfs.map(Arc::new),
+            time_page,
+            input_pages,
+            styles: 0x1F,
+            hold_type: 0,
+            exit: false,
+            fatal: None,
+            started: cpu.started,
+            gaps: BTreeSet::new(),
+        };
+        let mut machine = Self {
+            mem,
+            instructions: 0,
+            threads: Vec::new(),
+            current: 0,
+            os,
+            core: 0,
+            turn: 0,
+            next_id: 1,
+            heap: 0,
+            next_refresh: now + REFRESH,
+            next_input: now,
+            samples: 0,
+        };
+        assert!(machine.mem.map(MAIN_STACK, STACK_SIZE, Kind::Stack, R | W));
+        let handle = machine.add_thread(CODE, 0, MAIN_STACK + STACK_SIZE, 0x2C, 0).expect("eerste thread");
+        let main = machine.threads[0].as_mut().expect("eerste thread");
+        main.state = State::Ready;
+        main.cpu.x[1] = handle as u64;
+        machine
+    }
+
+    pub(super) fn load_segment(&mut self, offset: u64, data: &[u8], size: u64, perm: u64) -> bool {
+        let kind = if perm & W != 0 { Kind::CodeMutable } else { Kind::CodeStatic };
+        size == 0 || self.mem.map(CODE + offset, size, kind, perm) && self.mem.load_image(CODE + offset, data).is_ok()
+    }
+
+    fn add_thread(&mut self, entry: u64, arg: u64, sp: u64, priority: u32, core: usize) -> Option<u32> {
+        let slot = self.threads.iter().position(Option::is_none).unwrap_or(self.threads.len());
+        if slot >= MAX_THREADS {
+            return None;
+        }
+        if slot == self.threads.len() {
+            self.threads.push(None);
+        }
+        let tls = TLS_BASE + slot as u64 * PAGE;
+        if !self.mem.map(tls, PAGE, Kind::ThreadLocal, R | W) {
+            return None;
+        }
+        let this = ThreadRef { slot, id: self.next_id, done: Event::new(false) };
+        self.next_id += 1;
+        let mut cpu = Cpu { pc: entry, sp, tpidrro: tls, started: self.os.started, ..Default::default() };
+        cpu.x[0] = arg;
+        let tag = self.os.add(Object::Thread(this.clone()));
+        self.threads[slot] =
+            Some(Thread { cpu, this, state: State::Created, priority, core, mask: 1 << core, last_run: 0, tag, cancelled: false });
+        Some(tag)
+    }
+
+    /// Wat het programma vroeg en nog niet gebouwd is; voor het logboek.
+    pub fn gaps(&self) -> impl Iterator<Item = &str> {
+        self.os.gaps.iter().map(String::as_str)
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.os.display.frames
+    }
+
+    /// Slaat de instructie over waarop `run` is gestopt (voor tests).
+    pub fn skip_instruction(&mut self) {
+        self.cpu().pc += 4;
+    }
+
+    fn cpu(&mut self) -> &mut Cpu {
+        &mut self.threads[self.current].as_mut().expect("lopende thread").cpu
+    }
+
+    /// Draait tot het programma klaar is, `stop` waar wordt of er iets misgaat.
+    pub fn run(&mut self, stop: &AtomicBool, host: &mut impl Host) -> Result<(), Error> {
+        while !stop.load(Ordering::Relaxed) {
+            self.timers(host)?;
+            let Some(slot) = self.pick() else {
+                if self.threads.iter().all(Option::is_none) {
+                    return Ok(());
+                }
+                self.idle();
+                continue;
+            };
+            self.current = slot;
+            let mut budget = SLICE;
+            loop {
+                let thread = self.threads[slot].as_mut().expect("lopende thread");
+                let (done, event) = thread.cpu.run(&mut self.mem, budget);
+                self.instructions += done;
+                budget = budget.saturating_sub(done);
+                let flow = match event {
+                    None => Flow::Switch,
+                    Some(Stop::Svc(number)) => {
+                        // De aanroep zelf telt mee, zodat een lus van aanroepen ook een keer wisselt.
+                        budget = budget.saturating_sub(200);
+                        self.svc(number, host)?
+                    }
+                    Some(stop) => return Err(Error::Cpu { stop, pc: self.cpu().pc }),
+                };
+                match flow {
+                    Flow::Exit => return Ok(()),
+                    Flow::Continue if budget > 0 => {}
+                    _ => break,
+                }
+            }
+            if let Some(thread) = &mut self.threads[slot] {
+                // Een andere kern kan het geheugen veranderd hebben als deze weer aan de beurt is.
+                thread.cpu.exclusive = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Per kern de belangrijkste thread die verder kan; bij gelijke stand wie het langst wacht.
+    fn pick(&mut self) -> Option<usize> {
+        self.turn += 1;
+        for i in 1..=CORES {
+            let core = (self.core + i) % CORES;
+            let best = self
+                .threads
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, t)| t.as_ref().map(|t| (slot, t)))
+                .filter(|(_, t)| t.core == core && matches!(t.state, State::Ready))
+                .min_by_key(|(_, t)| (t.priority, t.last_run))
+                .map(|(slot, _)| slot);
+            if let Some(slot) = best {
+                self.core = core;
+                self.threads[slot].as_mut().expect("gekozen thread").last_run = self.turn;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Niemand kan verder: wacht tot de eerstvolgende gebeurtenis.
+    fn idle(&self) {
+        let first = self
+            .threads
+            .iter()
+            .flatten()
+            .filter_map(|t| if let State::Waiting { until, .. } = t.state { until } else { None })
+            .chain([self.next_refresh, self.next_input])
+            .min()
+            .expect("altijd een schermverversing");
+        std::thread::sleep(first.saturating_duration_since(Instant::now()));
+    }
+
+    /// Schermverversing, invoer, en threads waarvan het wachten voorbij is.
+    fn timers(&mut self, host: &mut impl Host) -> Result<(), Error> {
+        let now = Instant::now();
+        if now >= self.next_input {
+            self.next_input = now + INPUT;
+            input::update(&mut self.mem, &self.os.input_pages, self.samples, &host.pad());
+            self.samples += 1;
+        }
+        if now >= self.next_refresh {
+            self.next_refresh += REFRESH;
+            if self.next_refresh < now {
+                self.next_refresh = now + REFRESH; // achterstand niet inhalen
+            }
+            match self.os.display.refresh(&mut self.mem) {
+                Some(Ok(frame)) => host.frame(frame),
+                Some(Err(e)) => return Err(Error::Display(e)),
+                None => {}
+            }
+        }
+        for slot in 0..self.threads.len() {
+            let Some(thread) = &mut self.threads[slot] else { continue };
+            let State::Waiting { on, until } = &thread.state else { continue };
+            let expired = until.is_some_and(|t| now >= t);
+            match on {
+                Wait::Objects(objects) => {
+                    if let Some(i) = objects.iter().position(|o| o.signal().is_some_and(Event::is_set)) {
+                        thread.cpu.x[1] = i as u64;
+                        self.wake(slot, code::OK);
+                    } else if expired {
+                        self.wake(slot, code::TIMED_OUT);
+                    }
+                }
+                Wait::Sleep if expired => self.wake(slot, code::OK),
+                _ if expired => self.wake(slot, code::TIMED_OUT),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn wake(&mut self, slot: usize, result: u32) {
+        if let Some(thread) = &mut self.threads[slot] {
+            thread.cpu.x[0] = result as u64;
+            thread.state = State::Ready;
+        }
+    }
+
+    fn wait(&mut self, on: Wait, until: Option<Instant>) -> Flow {
+        self.threads[self.current].as_mut().expect("lopende thread").state = State::Waiting { on, until };
+        Flow::Switch
+    }
+
+    /// Wachtenden die voldoen, de belangrijkste eerst.
+    fn waiters(&self, test: impl Fn(&Wait) -> bool) -> Vec<usize> {
+        let mut found: Vec<_> = (0..self.threads.len())
+            .filter_map(|i| self.threads[i].as_ref().map(|t| (i, t)))
+            .filter(|(_, t)| matches!(&t.state, State::Waiting { on, .. } if test(on)))
+            .map(|(i, t)| (t.priority, t.last_run, i))
+            .collect();
+        found.sort();
+        found.into_iter().map(|(.., i)| i).collect()
+    }
+
+    /// Geeft het slot aan de volgende wachtende, of maakt het vrij.
+    fn unlock(&mut self, addr: u64) -> Result<(), Fault> {
+        let waiting = self.waiters(|w| matches!(w, Wait::Lock { addr: a } if *a == addr));
+        let owner = match waiting.first() {
+            Some(&slot) => {
+                let tag = self.threads[slot].as_ref().map_or(0, |t| t.tag);
+                self.wake(slot, code::OK);
+                tag | if waiting.len() > 1 { WAITERS } else { 0 }
+            }
+            None => 0,
+        };
+        self.mem.write_u32(addr, owner)
+    }
+
+    /// Een wachtende op een conditie krijgt het slot, of gaat daarvoor in de rij staan.
+    fn relock(&mut self, slot: usize, addr: u64) -> Result<(), Fault> {
+        let tag = self.threads[slot].as_ref().map_or(0, |t| t.tag);
+        match self.mem.read_u32(addr)? {
+            0 => {
+                self.mem.write_u32(addr, tag)?;
+                self.wake(slot, code::OK);
+            }
+            owner => {
+                self.mem.write_u32(addr, owner | WAITERS)?;
+                if let Some(thread) = &mut self.threads[slot] {
+                    thread.state = State::Waiting { on: Wait::Lock { addr }, until: None };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn object(&self, handle: u32) -> Option<Object> {
+        if handle == CURRENT_THREAD {
+            return self.threads[self.current].as_ref().map(|t| Object::Thread(t.this.clone()));
+        }
+        self.os.handles.get(&handle).cloned()
+    }
+
+    fn thread(&mut self, handle: u32) -> Option<&mut Thread> {
+        let Some(Object::Thread(this)) = self.object(handle) else { return None };
+        self.threads[this.slot].as_mut().filter(|t| t.this.id == this.id)
+    }
+
+    fn svc(&mut self, number: u16, host: &mut impl Host) -> Result<Flow, Error> {
+        let pc = self.cpu().pc - 4;
+        self.dispatch(number, host).unwrap_or_else(|f| Err(Error::Cpu { stop: f.into(), pc })).map_err(|e| match e {
+            Error::Svc { number, .. } => Error::Svc { number, pc },
+            e => e,
+        })
+    }
+
+    /// Voert de aanroep uit. De buitenste fout is ongeldig geheugen van het programma.
+    fn dispatch(&mut self, number: u16, host: &mut impl Host) -> Result<Result<Flow, Error>, Fault> {
+        use code::*;
+        let x: [u64; 8] = self.cpu().x[..8].try_into().unwrap();
+        let handle = |v: u64| v as u32;
+        let page = |v: u64| v.is_multiple_of(PAGE);
+        let mut second = None;
+        let result = match number {
+            0x01 => {
+                // SetHeapSize
+                if !x[1].is_multiple_of(0x20_0000) || x[1] > HEAP_REGION.1 {
+                    INVALID_SIZE
+                } else if x[1] > TOTAL_MEMORY {
+                    OUT_OF_RESOURCE
+                } else {
+                    let (base, old, new) = (HEAP_REGION.0, self.heap, x[1]);
+                    if new < old {
+                        self.mem.unmap(base + new, old - new, true);
+                    } else if new > old && !self.mem.map(base + old, new - old, Kind::Heap, R | W) {
+                        return Ok(self.finish(INVALID_MEMORY_STATE, None));
+                    }
+                    self.heap = new;
+                    second = Some(base);
+                    OK
+                }
+            }
+            0x02 => match x[2] {
+                // SetMemoryPermission
+                0 | 1 | 3 if page(x[0]) && page(x[1]) => {
+                    if self.mem.protect(x[0], x[1], x[2]) { OK } else { INVALID_MEMORY_STATE }
+                }
+                0 | 1 | 3 => INVALID_ADDRESS,
+                _ => 0xD801,
+            },
+            0x03 => if self.mem.set_attr(x[0], x[1], x[2], x[3]) { OK } else { INVALID_MEMORY_STATE },
+            0x04 => {
+                // MapMemory: het geheugen verhuist naar een nieuw adres, het oude wordt ontoegankelijk
+                let (dst, src, size) = (x[0], x[1], x[2]);
+                match self.mem.frames(src, size) {
+                    Some(frames) if self.mem.map_frames(dst, &frames, Kind::Stack, R | W) => {
+                        self.mem.protect(src, size, 0);
+                        OK
+                    }
+                    _ => INVALID_MEMORY_STATE,
+                }
+            }
+            0x05 => {
+                let (dst, src, size) = (x[0], x[1], x[2]);
+                if self.mem.is_mapped(dst, size) && self.mem.is_mapped(src, size) {
+                    self.mem.unmap(dst, size, false);
+                    self.mem.protect(src, size, R | W);
+                    OK
+                } else {
+                    INVALID_MEMORY_STATE
+                }
+            }
+            0x06 => {
+                // QueryMemory
+                let i = self.mem.query(x[2]);
+                let mut out = [i.addr, i.size].map(u64::to_le_bytes).concat();
+                out.extend([i.kind as u32, i.attr as u32, i.perm as u32, 0, 0, 0].map(u32::to_le_bytes).concat());
+                self.mem.write(x[0], &out)?;
+                second = Some(0);
+                OK
+            }
+            0x07 => return Ok(Ok(Flow::Exit)),
+            0x08 => {
+                // CreateThread(ingang, argument, stapel, belang, kern)
+                let core = if x[5] as i32 == -2 { 0 } else { x[5] as u32 as usize };
+                if core >= CORES || x[4] > 0x3F {
+                    INVALID_COMBINATION
+                } else {
+                    match self.add_thread(x[1], x[2], x[3], x[4] as u32, core) {
+                        Some(new) => {
+                            second = Some(new as u64);
+                            OK
+                        }
+                        None => OUT_OF_RESOURCE,
+                    }
+                }
+            }
+            0x09 => match self.thread(handle(x[0])) {
+                Some(t) if matches!(t.state, State::Created) => {
+                    t.state = State::Ready;
+                    OK
+                }
+                Some(_) => INVALID_STATE,
+                None => INVALID_HANDLE,
+            },
+            0x0A => {
+                // ExitThread
+                let slot = self.current;
+                if let Some(thread) = self.threads[slot].take() {
+                    thread.this.done.set(true);
+                    self.mem.unmap(TLS_BASE + slot as u64 * PAGE, PAGE, true);
+                }
+                return Ok(Ok(Flow::Switch));
+            }
+            0x0B => {
+                // SleepThread; nul en negatief betekenen: laat een ander even voorgaan
+                if x[0] as i64 <= 0 {
+                    return Ok(Ok(Flow::Switch));
+                }
+                return Ok(Ok(self.wait(Wait::Sleep, deadline(x[0]))));
+            }
+            0x0C => match self.thread(handle(x[1])) {
+                Some(t) => {
+                    second = Some(t.priority as u64);
+                    OK
+                }
+                None => INVALID_HANDLE,
+            },
+            0x0D => match self.thread(handle(x[0])) {
+                Some(_) if x[1] > 0x3F => 0xE001,
+                Some(t) => {
+                    t.priority = x[1] as u32;
+                    OK
+                }
+                None => INVALID_HANDLE,
+            },
+            0x0E => match self.thread(handle(x[2])) {
+                Some(t) => {
+                    let (core, mask) = (t.core as u64, t.mask);
+                    self.cpu().x[2] = mask;
+                    second = Some(core);
+                    OK
+                }
+                None => INVALID_HANDLE,
+            },
+            0x0F => {
+                let mask = x[2] & CORE_MASK;
+                match self.thread(handle(x[0])) {
+                    Some(t) => {
+                        let ideal = x[1] as i32;
+                        if ideal >= 0 && (ideal as usize) < CORES {
+                            t.core = ideal as usize;
+                        } else if mask != 0 && mask >> t.core & 1 == 0 {
+                            t.core = mask.trailing_zeros() as usize;
+                        }
+                        t.mask = if mask == 0 { 1 << t.core } else { mask };
+                        OK
+                    }
+                    None => INVALID_HANDLE,
+                }
+            }
+            0x10 => {
+                let core = self.threads[self.current].as_ref().map_or(0, |t| t.core);
+                self.cpu().x[0] = core as u64;
+                return Ok(Ok(Flow::Continue));
+            }
+            0x11 | 0x12 | 0x17 => match self.object(handle(x[0])) {
+                // SignalEvent, ClearEvent, ResetSignal
+                Some(Object::Event(e)) => {
+                    if number == 0x17 && !e.is_set() {
+                        INVALID_STATE
+                    } else {
+                        e.set(number == 0x11);
+                        OK
+                    }
+                }
+                Some(Object::Thread(t)) if number == 0x17 => if t.done.is_set() { OK } else { INVALID_STATE },
+                _ => INVALID_HANDLE,
+            },
+            0x13 => match self.object(handle(x[0])) {
+                // MapSharedMemory
+                Some(Object::Shared(frames)) if frames.len() as u64 * PAGE == x[2] => {
+                    if self.mem.map_frames(x[1], &frames, Kind::Shared, x[3] & (R | W)) { OK } else { INVALID_MEMORY_STATE }
+                }
+                Some(Object::Shared(_)) => INVALID_SIZE,
+                _ => INVALID_HANDLE,
+            },
+            0x14 => {
+                self.mem.unmap(x[1], x[2], false);
+                OK
+            }
+            0x15 => {
+                // CreateTransferMemory
+                if !self.mem.is_mapped(x[1], x[2]) {
+                    INVALID_MEMORY_STATE
+                } else {
+                    second = Some(self.os.add(Object::Transfer { addr: x[1], size: x[2] }) as u64);
+                    OK
+                }
+            }
+            0x51 => match self.object(handle(x[0])) {
+                Some(Object::Transfer { addr, size }) if size == x[2] => match self.mem.frames(addr, size) {
+                    Some(frames) if self.mem.map_frames(x[1], &frames, Kind::Transfer, R | W) => OK,
+                    _ => INVALID_MEMORY_STATE,
+                },
+                _ => INVALID_HANDLE,
+            },
+            0x52 => {
+                self.mem.unmap(x[1], x[2], false);
+                OK
+            }
+            0x16 => match self.os.handles.remove(&handle(x[0])) {
+                Some(_) => OK,
+                None => INVALID_HANDLE,
+            },
+            0x18 => {
+                // WaitSynchronization
+                let count = x[2] as u32;
+                if count > 0x40 {
+                    OUT_OF_RANGE
+                } else {
+                    let mut objects = Vec::new();
+                    for i in 0..count as u64 {
+                        let h = self.mem.read_u32(x[1] + i * 4)?;
+                        match self.object(h) {
+                            Some(o) => objects.push(o),
+                            None => return Ok(self.finish(INVALID_HANDLE, None)),
+                        }
+                    }
+                    let me = self.threads[self.current].as_mut().expect("lopende thread");
+                    if let Some(i) = objects.iter().position(|o| o.signal().is_some_and(Event::is_set)) {
+                        second = Some(i as u64);
+                        OK
+                    } else if std::mem::take(&mut me.cancelled) {
+                        CANCELLED
+                    } else if x[3] == 0 {
+                        TIMED_OUT
+                    } else {
+                        return Ok(Ok(self.wait(Wait::Objects(objects), deadline(x[3]))));
+                    }
+                }
+            }
+            0x19 => {
+                // CancelSynchronization
+                let Some(t) = self.thread(handle(x[0])) else { return Ok(self.finish(INVALID_HANDLE, None)) };
+                let slot = t.this.slot;
+                if matches!(t.state, State::Waiting { on: Wait::Objects(_), .. }) {
+                    self.wake(slot, CANCELLED);
+                } else {
+                    t.cancelled = true;
+                }
+                OK
+            }
+            0x1A => {
+                // ArbitrateLock(eigenaar, slot, ik)
+                if self.mem.read_u32(x[1])? != x[0] as u32 | WAITERS {
+                    OK
+                } else if self.object(handle(x[0])).is_none() {
+                    INVALID_HANDLE
+                } else {
+                    self.threads[self.current].as_mut().expect("lopende thread").tag = x[2] as u32;
+                    return Ok(Ok(self.wait(Wait::Lock { addr: x[1] }, None)));
+                }
+            }
+            0x1B => {
+                self.unlock(x[0])?;
+                OK
+            }
+            0x1C => {
+                // WaitProcessWideKeyAtomic(slot, conditie, ik, tijd)
+                self.threads[self.current].as_mut().expect("lopende thread").tag = x[2] as u32;
+                self.mem.write_u32(x[1], 1)?;
+                self.unlock(x[0])?;
+                if x[3] == 0 {
+                    TIMED_OUT
+                } else {
+                    return Ok(Ok(self.wait(Wait::Condition { key: x[1], lock: x[0] }, deadline(x[3]))));
+                }
+            }
+            0x1D => {
+                // SignalProcessWideKey
+                let waiting = self.waiters(|w| matches!(w, Wait::Condition { key, .. } if *key == x[0]));
+                let count = if x[1] as i32 <= 0 { usize::MAX } else { x[1] as u32 as usize };
+                for &slot in waiting.iter().take(count) {
+                    let Some(Thread { state: State::Waiting { on: Wait::Condition { lock, .. }, .. }, .. }) = self.threads[slot] else { continue };
+                    self.relock(slot, lock)?;
+                }
+                if waiting.len() <= count {
+                    self.mem.write_u32(x[0], 0)?;
+                }
+                return Ok(Ok(Flow::Continue)); // geen uitkomst
+            }
+            0x1E => {
+                let ticks = self.cpu().ticks();
+                self.cpu().x[0] = ticks;
+                return Ok(Ok(Flow::Continue));
+            }
+            0x1F => {
+                // ConnectToNamedPort
+                let mut name = [0; 12];
+                self.mem.read_into(x[1], &mut name)?;
+                if name.starts_with(b"sm:\0") {
+                    second = Some(self.os.session(Service::Sm) as u64);
+                    OK
+                } else {
+                    NOT_FOUND
+                }
+            }
+            0x21 => {
+                let tls = self.cpu().tpidrro;
+                self.send(tls, handle(x[0]))?
+            }
+            0x22 => self.send(x[0], handle(x[2]))?,
+            0x24 => {
+                second = Some(PROCESS_ID);
+                if handle(x[1]) == CURRENT_PROCESS || self.object(handle(x[1])).is_some() { OK } else { INVALID_HANDLE }
+            }
+            0x25 => match self.thread(handle(x[1])) {
+                Some(t) => {
+                    second = Some(t.this.id);
+                    OK
+                }
+                None => INVALID_HANDLE,
+            },
+            0x26 => {
+                // Met de hoogste bit aan is het alleen een melding
+                if x[0] & 0x8000_0000 != 0 {
+                    OK
+                } else {
+                    return Ok(Err(Error::Break(x[0])));
+                }
+            }
+            0x27 => {
+                let text = self.mem.bytes(x[0], x[1])?;
+                host.text(&text);
+                OK
+            }
+            0x29 => match self.info(x[1] as u32, x[3]) {
+                Ok(value) => {
+                    second = Some(value);
+                    OK
+                }
+                Err(e) => e,
+            },
+            0x2A | 0x2B => OK, // caches bestaan hier niet
+            0x2C => {
+                // MapPhysicalMemory
+                let end = x[0].checked_add(x[1]);
+                if !page(x[0]) || !page(x[1]) || end.is_none_or(|e| x[0] < ALIAS_REGION.0 || e > ALIAS_REGION.0 + ALIAS_REGION.1) {
+                    INVALID_MEMORY_RANGE
+                } else {
+                    for at in (x[0]..x[0] + x[1]).step_by(PAGE as usize) {
+                        let _ = self.mem.map(at, PAGE, Kind::Heap, R | W); // al aanwezig is goed
+                    }
+                    OK
+                }
+            }
+            0x2D => {
+                self.mem.unmap(x[0], x[1], true);
+                OK
+            }
+            0x34 => {
+                // WaitForAddress(adres, soort, waarde, tijd)
+                let value = self.mem.read_u32(x[0])? as i32;
+                let want = x[2] as i32;
+                let waits = match x[1] as u32 {
+                    0 => value < want,
+                    1 => {
+                        if value < want {
+                            self.mem.write_u32(x[0], value.wrapping_sub(1) as u32)?;
+                        }
+                        value < want
+                    }
+                    2 => value == want,
+                    _ => return Ok(self.finish(INVALID_ENUM, None)),
+                };
+                if !waits {
+                    INVALID_STATE
+                } else if x[3] == 0 {
+                    TIMED_OUT
+                } else {
+                    return Ok(Ok(self.wait(Wait::Address(x[0]), deadline(x[3]))));
+                }
+            }
+            0x35 => {
+                // SignalToAddress(adres, soort, waarde, aantal)
+                let waiting = self.waiters(|w| matches!(w, Wait::Address(a) if *a == x[0]));
+                let count = if x[3] as i32 <= 0 { usize::MAX } else { x[3] as u32 as usize };
+                let want = x[2] as i32;
+                let new = match x[1] as u32 {
+                    0 => None,
+                    1 => Some(want.wrapping_add(1)),
+                    2 if waiting.is_empty() => Some(want.wrapping_add(1)),
+                    2 if x[3] as i32 <= 0 => Some(want.wrapping_sub(2)),
+                    2 if waiting.len() <= count => Some(want.wrapping_sub(1)),
+                    2 => Some(want),
+                    _ => return Ok(self.finish(INVALID_ENUM, None)),
+                };
+                if let Some(new) = new {
+                    if self.mem.read_u32(x[0])? as i32 != want {
+                        return Ok(self.finish(INVALID_STATE, None));
+                    }
+                    self.mem.write_u32(x[0], new as u32)?;
+                }
+                for &slot in waiting.iter().take(count) {
+                    self.wake(slot, OK);
+                }
+                OK
+            }
+            0x45 => {
+                // CreateEvent: schrijf- en leeskant van hetzelfde sein
+                let event = Event::new(false);
+                let read = self.os.event(&event);
+                self.cpu().x[2] = read as u64;
+                second = Some(self.os.event(&event) as u64);
+                OK
+            }
+            _ => return Ok(Err(Error::Svc { number, pc: 0 })),
+        };
+        Ok(self.finish(result, second))
+    }
+
+    fn finish(&mut self, result: u32, second: Option<u64>) -> Result<Flow, Error> {
+        if let Some(code) = self.os.fatal {
+            return Err(Error::Break(code as u64));
+        }
+        if self.os.exit {
+            return Ok(Flow::Exit);
+        }
+        let cpu = self.cpu();
+        cpu.x[0] = result as u64;
+        if let Some(v) = second {
+            cpu.x[1] = v;
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn info(&mut self, kind: u32, sub: u64) -> Result<u64, u32> {
+        let used = self.heap + STACK_SIZE + 0x100_0000;
+        Ok(match kind {
+            0 => CORE_MASK,
+            1 => u64::MAX,
+            2 => ALIAS_REGION.0,
+            3 => ALIAS_REGION.1,
+            4 => HEAP_REGION.0,
+            5 => HEAP_REGION.1,
+            6 | 21 => TOTAL_MEMORY,
+            7 | 22 => used.min(TOTAL_MEMORY),
+            8 => 0,
+            11 => {
+                // Willekeur per start, aangevuld met welk van de vier getallen gevraagd wordt
+                use std::hash::{BuildHasher, RandomState};
+                RandomState::new().hash_one(sub)
+            }
+            12 => CODE,
+            13 => mem::LIMIT - CODE,
+            14 => STACK_REGION.0,
+            15 => STACK_REGION.1,
+            16 | 17 | 28 => 0,
+            18 => 0x0100_0000_0000_1000,
+            23 => 1,
+            24 => (MAX_THREADS - self.threads.iter().flatten().count()) as u64,
+            25 | 0xF000_0002 => self.cpu().ticks(),
+            _ => return Err(code::INVALID_ENUM),
+        })
+    }
+
+    /// SendSyncRequest: het bericht staat op `addr`, het antwoord komt op dezelfde plek.
+    fn send(&mut self, addr: u64, handle: u32) -> Result<u32, Fault> {
+        let Some(Object::Session(session)) = self.object(handle) else { return Ok(code::INVALID_HANDLE) };
+        let raw = self.mem.bytes(addr, ipc::MESSAGE as u64)?;
+        let Some(message) = ipc::parse(&raw) else { return Ok(code::INVALID_COMBINATION) };
+        let (os, mem) = (&mut self.os, &mut self.mem);
+        const NO_OBJECT: u32 = 0x1_AC0A;
+        let mut guard = session.lock().unwrap();
+        let answer = match message {
+            Message::Close => return Ok(code::OK),
+            Message::Control(req) => {
+                let reply = match req.id {
+                    0 => {
+                        let service = guard.service.clone();
+                        let domain = guard.domain.get_or_insert_with(|| vec![Some(service)]);
+                        debug_assert!(!domain.is_empty());
+                        Ok(Reply::u32(1))
+                    }
+                    1 => {
+                        let index = (req.u32(0) as usize).wrapping_sub(1);
+                        match guard.domain.as_ref().and_then(|d| d.get(index).cloned().flatten()) {
+                            Some(service) => Ok(Reply { moved: vec![os.session(service)], ..Reply::default() }),
+                            None => Err(NO_OBJECT),
+                        }
+                    }
+                    2 | 4 => {
+                        let copy = os.add(Object::Session(session.clone()));
+                        Ok(Reply { moved: vec![copy], ..Reply::default() })
+                    }
+                    3 => Ok(Reply::data(&services::POINTER_BUFFER.to_le_bytes())),
+                    _ => Err(NO_OBJECT),
+                };
+                ipc::build(reply, None)
+            }
+            Message::Request(req) => {
+                let service = guard.service.clone();
+                let mut reply = service.call(os, mem, &req);
+                if let Ok(reply) = &mut reply {
+                    for service in std::mem::take(&mut reply.services) {
+                        reply.moved.push(os.session(service));
+                    }
+                }
+                ipc::build(reply, None)
+            }
+            Message::Domain { object, request } => {
+                let index = (object as usize).wrapping_sub(1);
+                let service = guard.domain.as_ref().and_then(|d| d.get(index).cloned().flatten());
+                let mut reply = match service {
+                    Some(service) => service.call(os, mem, &request),
+                    None => Err(NO_OBJECT),
+                };
+                let mut objects = Vec::new();
+                if let (Ok(reply), Some(domain)) = (&mut reply, &mut guard.domain) {
+                    for service in std::mem::take(&mut reply.services) {
+                        let at = domain.iter().position(Option::is_none).unwrap_or_else(|| {
+                            domain.push(None);
+                            domain.len() - 1
+                        });
+                        domain[at] = Some(service);
+                        objects.push(at as u32 + 1);
+                    }
+                }
+                ipc::build(reply, Some(&objects))
+            }
+            Message::DomainClose(object) => {
+                if let Some(slot) = guard.domain.as_mut().and_then(|d| d.get_mut((object as usize).wrapping_sub(1))) {
+                    *slot = None;
+                }
+                ipc::build(Ok(Reply::default()), Some(&[]))
+            }
+        };
+        self.mem.write(addr, &answer)?;
+        Ok(code::OK)
+    }
+}
+
+/// Rechten van de drie delen van een programma: code, vaste gegevens en gegevens.
+pub(super) const SEGMENTS: [u64; 3] = [R | X, R, R | W];

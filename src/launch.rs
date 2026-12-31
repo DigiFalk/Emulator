@@ -1,17 +1,18 @@
 use crate::config::Config;
 use crate::engine::{self, Choice, Installed};
 use crate::library::Game;
-use crate::nx::{self, Format, Machine};
+use crate::nx::{self, Format, Frame, Machine, Pad};
+use crate::storage;
 use crate::systems::{System, OWN_CORE};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// De gekozen engine van de gebruiker voor deze game, anders de eerste beschikbare.
 pub fn choose(config: &Config, system: &System, game: &Game, installed: &Installed) -> Option<Choice> {
@@ -24,6 +25,10 @@ pub fn choose(config: &Config, system: &System, game: &Game, installed: &Install
 /// Waarom een game (nog) niet kan starten.
 pub fn problem(system: &System, game: &Game, choice: Option<&Choice>, installed: &Installed) -> Option<String> {
     if own_core(system) {
+        // Niet openen als dat eerst een download zou starten.
+        if game.copy_first || storage::online_only(&game.path) {
+            return None;
+        }
         return check_switch(&game.path).err();
     }
     choice.is_none().then(|| engine::missing_text(system, installed))
@@ -48,33 +53,77 @@ fn check_switch(path: &Path) -> Result<(), String> {
 /// Een programma dat in onze eigen kern draait.
 pub struct Session {
     pub text: Receiver<String>,
+    /// Het nieuwste beeld; een beeld dat het scherm niet haalt wordt overschreven.
+    pub frame: Arc<Mutex<Option<Frame>>>,
+    pub pad: Arc<Mutex<Pad>>,
     pub result: JoinHandle<Result<(), String>>,
     pub stop: Arc<AtomicBool>,
 }
 
-pub fn start_own(path: &Path, wake: impl Fn() + Send + 'static) -> Result<Session, String> {
+struct Link<F> {
+    text: SyncSender<String>,
+    frame: Arc<Mutex<Option<Frame>>>,
+    pad: Arc<Mutex<Pad>>,
+    stop: Arc<AtomicBool>,
+    wake: F,
+}
+
+impl<F: Fn()> nx::Host for Link<F> {
+    fn text(&mut self, bytes: &[u8]) {
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        while let Err(TrySendError::Full(back)) = self.text.try_send(text) {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            text = back;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (self.wake)();
+    }
+    fn frame(&mut self, frame: Frame) {
+        *self.frame.lock().unwrap() = Some(frame);
+        (self.wake)();
+    }
+    fn pad(&mut self) -> Pad {
+        *self.pad.lock().unwrap()
+    }
+}
+
+/// `sd` is de map die het programma als geheugenkaart ziet.
+pub fn start_own(path: &Path, sd: PathBuf, wake: impl Fn() + Send + 'static) -> Result<Session, String> {
     check_switch(path)?;
     let file = fs::read(path).map_err(|e| format!("Bestand is niet leesbaar: {e}"))?;
-    let mut machine = Machine::load_nro(&file).map_err(|e| e.to_string())?;
-    let stop = Arc::new(AtomicBool::new(false));
+    let mut machine = Machine::load_nro(&file, sd).map_err(|e| e.to_string())?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // Begrensd, zodat een programma dat eindeloos schrijft het geheugen niet vult.
     let (tx, text) = sync_channel(256);
-    let stopped = stop.clone();
+    let (frame, pad, stop) = (Arc::default(), Arc::default(), Arc::new(AtomicBool::new(false)));
+    let mut link = Link { text: tx, frame: Arc::clone(&frame), pad: Arc::clone(&pad), stop: stop.clone(), wake };
     let result = std::thread::spawn(move || {
-        let result = machine.run(&stopped, |bytes| {
-            let mut text = String::from_utf8_lossy(bytes).into_owned();
-            while let Err(TrySendError::Full(back)) = tx.try_send(text) {
-                if stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-                text = back;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            wake();
-        });
-        result.map_err(|e| e.to_string())
+        let start = Instant::now();
+        let result = machine.run(&link.stop.clone(), &mut link).map_err(|e| e.to_string());
+        let _ = write_report(&name, &machine, start.elapsed(), &result);
+        result
     });
-    Ok(Session { text, result, stop })
+    Ok(Session { text, frame, pad, result, stop })
+}
+
+/// Bewaart wat er bij de laatste keer spelen gebeurde, om problemen te kunnen oplossen.
+fn write_report(name: &str, machine: &Machine, time: Duration, result: &Result<(), String>) -> io::Result<()> {
+    let secs = time.as_secs_f64().max(0.001);
+    let mut text = format!(
+        "Emulator {}\nProgramma: {name}\nTijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nBeelden: {} ({:.1}/s)\nUitkomst: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        machine.instructions,
+        machine.instructions as f64 / secs / 1e6,
+        machine.frames(),
+        machine.frames() as f64 / secs,
+        result.as_ref().map_or_else(String::as_str, |_| "goed afgesloten"),
+    );
+    machine.gaps().for_each(|gap| text.push_str(&format!("Ontbreekt nog: {gap}\n")));
+    let log = log_path();
+    fs::create_dir_all(log.parent().unwrap_or(Path::new(".")))?;
+    fs::write(log, text)
 }
 
 pub fn log_path() -> PathBuf {

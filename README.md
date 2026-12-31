@@ -4,9 +4,20 @@ Eén programma voor al je eigen game-backups, bedoeld voor handhelds met Windows
 (eerste doel: Lenovo Legion Go). Je zet je games in een map per console; het programma herkent ze
 en kiest zelf wat nodig is.
 
-**Stand van zaken:** voor Switch bouwen we een eigen kern, vanaf nul. Die draait nu alleen kleine
-testprogramma's, **nog geen commerciële games**. De andere consoles gebruiken voorlopig losse
+**Stand van zaken:** voor Switch bouwen we een eigen kern, vanaf nul. Die draait nu eenvoudige
+zelfgemaakte programma's (`.nro`) met beeld en knoppen, **nog geen commerciële games**. De andere consoles gebruiken voorlopig losse
 emulators ("engines"), tot ze een eigen kern hebben.
+
+## Installeren
+
+Elke bouw levert twee installers op, te vinden bij de laatste geslaagde run onder **Actions** op GitHub:
+
+- **Windows:** `Emulator-Windows` bevat `Emulator-installer.exe`. Geen beheerdersrechten nodig. De
+  installer is niet ondertekend, dus Windows waarschuwt de eerste keer.
+- **Linux (ook SteamOS en Bazzite):** `Emulator-Linux` bevat `Emulator-linux.tar.gz`. Pak uit en start
+  `emulator/install.sh`. Verwijderen kan met `install.sh --remove`.
+
+Games, saves en instellingen blijven bij bijwerken en verwijderen staan.
 
 ## Wat er niet in zit
 
@@ -20,15 +31,17 @@ keys, BIOS of games. Die komen altijd van de gebruiker zelf, van eigen hardware 
 |---|---|
 | Processor (ARMv8, interpreter) | werkt; ontbreekt: crypto, verzadigend rekenen (deels), halve precisie, andere afrondingsmodi |
 | Geheugen en NRO-lader | werkt |
-| Systeemaanroepen | 7 van de ruim 100 |
-| Threads en services (bestanden, invoer, scherm) | nog niet |
+| Systeemaanroepen en threads | wat eenvoudige homebrew nodig heeft |
+| Diensten (bestanden, invoer, scherm, klok) | de basis; de rest wordt gemeld in het logboek |
+| Beeld dat het programma zelf tekent | werkt, maar langzaam: 5 tot 30 beelden per seconde |
 | Grafische chip naar Vulkan | nog niet |
 | Geluid | nog niet |
 | Vertaler naar x86-code (nodig voor speelbare snelheid) | nog niet |
 | Laden van .nsp/.xci met eigen keys | nog niet |
 
 De processor wordt per instructie vergeleken met qemu (Cortex-A57, het type in de Switch). De
-testbestanden komen uit `tests/nx/build.py`. Een NRO draaien zonder venster:
+testbestanden komen uit `tests/nx/build.py`; het homebrew-programma `demo.nro` uit
+`tests/nx/homebrew`. Een NRO draaien zonder venster:
 
 ```bash
 cargo run --release --example nxrun -- tests/nx/data/program-O2.nro
@@ -45,7 +58,15 @@ Emulator/
   games/ps1/ ...     één map per console
   bios/              BIOS voor RetroArch-consoles
   engines/           losse emulators voor de andere consoles
+  switch-sd/         de geheugenkaart voor Switch-homebrew
 ```
+
+Onder **Instellingen** voeg je meer mappen toe: een andere schijf, een netwerkschijf (ook
+`\\nas\games`) of de map van OneDrive, Google Drive, Dropbox en dergelijke. Zo'n map heeft submappen
+per console, of is zelf de map van één console. Games van het netwerk en uit de cloud worden bij de
+eerste start naar de eigen schijf gekopieerd, zodat het spel daar niet op hoeft te wachten. We bewaren
+50 GB aan kopieën (`cache_gb`); de langst niet gespeelde gaan het eerst weg. Inloggen bij een
+clouddienst doet het programma niet zelf: de app van die dienst moet de map tonen.
 
 Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
 
@@ -59,7 +80,15 @@ Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
 | B | Backspace | terug |
 | X | E | andere engine voor deze game |
 | Y | F5 | vernieuwen |
+| Select | F2 | instellingen |
 | Start | Escape | afsluiten |
+
+De controllers van de handheld en losse controllers worden vanzelf gevonden. Onder **Instellingen**
+kies je per Switch-knop een andere knop; dat wordt per type controller onthouden.
+
+In een Switch-programma zijn alle knoppen voor het spel. **Select + Start** (of Escape) brengt je terug
+naar de lijst. Toetsenbord: X, Z, S, A = A, B, X, Y; Q, W = L, R; 1, 2 = ZL, ZR; Enter = plus;
+Backspace = min.
 
 ## Instellingen
 
@@ -70,6 +99,10 @@ wijzigt, pas je die hier aan:
 ```toml
 root = 'D:\Emulator'
 fullscreen = true
+cache_gb = 50
+
+[[folders]]
+path = 'Z:\games'
 
 [engines.cemu]
 path = 'D:\Cemu\Cemu.exe'

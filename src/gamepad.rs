@@ -1,10 +1,12 @@
-//! Leest de controller op een eigen thread, zodat het scherm stil kan staan (en geen accu
-//! verbruikt) tot er echt iets gebeurt.
+//! Vindt controllers vanzelf (ook die van de handheld) en leest ze op een eigen thread, zodat het
+//! scherm stil kan staan (en geen accu verbruikt) tot er echt iets gebeurt.
 
-use gilrs::{Axis, Button, EventType, Gilrs};
+use crate::nx::input::{button, Pad};
+use gilrs::{Axis, Button, EventType, Gamepad, Gilrs};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,20 +20,116 @@ pub enum Action {
     Rescan,
     SwitchEngine,
     Menu,
+    Settings,
+    /// De knop waar het instellingenscherm om vroeg; hoort bij `Shared::active`.
+    Captured(u32),
 }
 
-/// `paused` staat aan zolang een game draait; dan negeren we alle knoppen.
-pub fn listen(paused: Arc<AtomicBool>, wake: impl Fn() + Send + 'static) -> Receiver<Action> {
+/// Switch-knop, naam, en de knop op de controller die er standaard bij hoort.
+/// Op dezelfde plek als op een Switch: A zit rechts, B onder.
+pub const BUTTONS: [(u64, &str, Button, &str); 16] = [
+    (button::A, "A", Button::East, "rechts (B / ○)"),
+    (button::B, "B", Button::South, "onder (A / ✕)"),
+    (button::X, "X", Button::North, "boven (Y / △)"),
+    (button::Y, "Y", Button::West, "links (X / □)"),
+    (button::L, "L", Button::LeftTrigger, "LB"),
+    (button::R, "R", Button::RightTrigger, "RB"),
+    (button::ZL, "ZL", Button::LeftTrigger2, "LT"),
+    (button::ZR, "ZR", Button::RightTrigger2, "RT"),
+    (button::PLUS, "Plus", Button::Start, "Start"),
+    (button::MINUS, "Min", Button::Select, "Select"),
+    (button::STICK_L, "Linkerstick", Button::LeftThumb, "linkerstick indrukken"),
+    (button::STICK_R, "Rechterstick", Button::RightThumb, "rechterstick indrukken"),
+    (button::UP, "Omhoog", Button::DPadUp, "D-pad omhoog"),
+    (button::DOWN, "Omlaag", Button::DPadDown, "D-pad omlaag"),
+    (button::LEFT, "Links", Button::DPadLeft, "D-pad links"),
+    (button::RIGHT, "Rechts", Button::DPadRight, "D-pad rechts"),
+];
+
+/// Eigen indeling per controller: naam van de Switch-knop naar knopcode.
+pub type Layout = BTreeMap<String, u32>;
+pub type Layouts = BTreeMap<String, Layout>;
+
+/// Een gevonden controller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Info {
+    /// Herkent dit type controller de volgende keer.
+    pub key: String,
+    pub name: String,
+    pub defaults: [Option<u32>; 16],
+}
+
+impl Info {
+    /// Welke knopcode bij elke Switch-knop hoort.
+    pub fn codes(&self, layout: Option<&Layout>) -> [Option<u32>; 16] {
+        std::array::from_fn(|i| layout.and_then(|l| l.get(BUTTONS[i].1).copied()).or(self.defaults[i]))
+    }
+
+    /// Zet `code` op Switch-knop `target`. Had een andere knop die code, dan ruilen ze,
+    /// zodat er nooit een knop onbereikbaar wordt.
+    pub fn assign(&self, layout: &mut Layout, target: usize, code: u32) {
+        let codes = self.codes(Some(layout));
+        for (i, (_, name, ..)) in BUTTONS.iter().enumerate() {
+            if i != target && codes[i] == Some(code) {
+                match codes[target] {
+                    Some(old) => layout.insert(name.to_string(), old),
+                    None => layout.remove(*name),
+                };
+            }
+        }
+        layout.insert(BUTTONS[target].1.into(), code);
+        layout.retain(|name, code| BUTTONS.iter().zip(&self.defaults).any(|(b, d)| b.1 == name && *d != Some(*code)));
+    }
+
+    pub fn describe(&self, code: Option<u32>) -> String {
+        let Some(code) = code else { return "–".into() };
+        let known = self.defaults.iter().position(|d| *d == Some(code));
+        known.map_or_else(|| format!("knop {code}"), |i| BUTTONS[i].3.into())
+    }
+}
+
+/// Wat het scherm en de controllerthread delen.
+#[derive(Default)]
+pub struct Shared {
+    /// Aan zolang een externe engine draait; dan negeren we alle knoppen.
+    pub paused: AtomicBool,
+    /// De eerstvolgende knop hoort bij het instellingenscherm.
+    pub capture: AtomicBool,
+    /// Stand van alle controllers samen, voor spellen in onze eigen kern.
+    pub pad: Mutex<Pad>,
+    pub layouts: Mutex<Layouts>,
+    /// De controller die het laatst is gebruikt.
+    pub active: Mutex<Option<Info>>,
+}
+
+pub fn listen(shared: Arc<Shared>, wake: impl Fn() + Send + 'static) -> Receiver<Action> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let Ok(mut gilrs) = Gilrs::new() else { return };
+        *shared.active.lock().unwrap() = gilrs.gamepads().next().map(|(_, pad)| info(pad));
+        wake();
         let mut held: Option<(Action, Instant)> = None;
         let mut stick = 0i8;
         loop {
             let timeout = held.map(|(_, at)| at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
             let event = gilrs.next_event_blocking(Some(timeout.unwrap_or(Duration::from_secs(60))));
+            if let Some(event) = &event {
+                *shared.pad.lock().unwrap() = read_all(&gilrs, &shared.layouts.lock().unwrap());
+                let mut active = shared.active.lock().unwrap();
+                match event.event {
+                    EventType::Connected | EventType::ButtonPressed(..) => *active = Some(info(gilrs.gamepad(event.id))),
+                    EventType::Disconnected => *active = gilrs.gamepads().next().map(|(_, pad)| info(pad)),
+                    _ => {}
+                }
+                if matches!(event.event, EventType::Connected | EventType::Disconnected) {
+                    wake();
+                }
+            }
             let mut action = None;
             match event.map(|e| e.event) {
+                Some(EventType::ButtonPressed(_, code)) if shared.capture.swap(false, Ordering::Relaxed) => {
+                    action = Some(Action::Captured(code.into_u32()));
+                }
                 Some(EventType::ButtonPressed(button, _)) => action = map(button),
                 Some(EventType::ButtonReleased(Button::DPadUp | Button::DPadDown, _) | EventType::Disconnected) => held = None,
                 Some(EventType::AxisChanged(Axis::LeftStickY, value, _)) => {
@@ -50,7 +148,7 @@ pub fn listen(paused: Arc<AtomicBool>, wake: impl Fn() + Send + 'static) -> Rece
                 }
                 _ => {}
             }
-            if paused.load(Ordering::Relaxed) {
+            if shared.paused.load(Ordering::Relaxed) {
                 held = None;
                 continue;
             }
@@ -72,6 +170,31 @@ pub fn listen(paused: Arc<AtomicBool>, wake: impl Fn() + Send + 'static) -> Rece
     rx
 }
 
+fn key(pad: Gamepad<'_>) -> String {
+    pad.uuid().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn info(pad: Gamepad<'_>) -> Info {
+    let defaults = BUTTONS.map(|(_, _, b, _)| pad.button_code(b).map(|c| c.into_u32()));
+    Info { key: key(pad), name: pad.name().into(), defaults }
+}
+
+/// Alle controllers tellen mee; zo stoort een stille controller nooit een andere.
+fn read_all(gilrs: &Gilrs, layouts: &Layouts) -> Pad {
+    let mut all = Pad::default();
+    let furthest = |a: [f32; 2], b: [f32; 2]| if a[0].hypot(a[1]) >= b[0].hypot(b[1]) { a } else { b };
+    for (_, pad) in gilrs.gamepads() {
+        let codes = info(pad).codes(layouts.get(&key(pad)));
+        for (code, _) in pad.state().buttons().filter(|(_, data)| data.is_pressed()) {
+            let code = Some(code.into_u32());
+            all.buttons |= BUTTONS.iter().zip(codes).filter(|(_, c)| *c == code).fold(0, |all, (b, _)| all | b.0);
+        }
+        all.left = furthest(all.left, [pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)]);
+        all.right = furthest(all.right, [pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)]);
+    }
+    all
+}
+
 fn map(button: Button) -> Option<Action> {
     Some(match button {
         Button::DPadUp => Action::Up,
@@ -83,6 +206,31 @@ fn map(button: Button) -> Option<Action> {
         Button::North => Action::Rescan,
         Button::West => Action::SwitchEngine,
         Button::Start => Action::Menu,
+        Button::Select => Action::Settings,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remapping_swaps_and_forgets_defaults() {
+        let info = Info { key: "k".into(), name: "n".into(), defaults: std::array::from_fn(|i| (i < 15).then_some(100 + i as u32)) };
+        let mut layout = Layout::new();
+        info.assign(&mut layout, 0, 101); // A op de knop van B
+        let codes = info.codes(Some(&layout));
+        assert_eq!((codes[0], codes[1]), (Some(101), Some(100)));
+        info.assign(&mut layout, 0, 100); // en weer terug
+        assert!(layout.is_empty(), "{layout:?}");
+
+        info.assign(&mut layout, 2, 999); // extra knop achterop
+        assert_eq!(info.codes(Some(&layout))[2], Some(999));
+        assert_eq!(info.describe(Some(999)), "knop 999");
+        info.assign(&mut layout, 2, 102);
+        assert!(layout.is_empty());
+        info.assign(&mut layout, 15, 104); // had zelf geen knop
+        assert_eq!(info.codes(Some(&layout))[15], Some(104));
+    }
 }

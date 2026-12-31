@@ -9,8 +9,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, file: emulator.exe, name: emulator-windows }
-          - { os: ubuntu-22.04, file: emulator, name: emulator-linux }
+          - { os: windows-latest, file: target/installer/Emulator-installer.exe, name: Emulator-Windows }
+          - { os: ubuntu-22.04, file: target/installer/Emulator-linux.tar.gz, name: Emulator-Linux }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -21,8 +21,35 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+          $version = (Select-String Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$version" installer\windows.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Proef: installeren, draaien, verwijderen.
+          Start-Process target\installer\Emulator-installer.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $app = "$env:LOCALAPPDATA\Programs\Emulator"
+          $run = Start-Process "$app\emulator.exe" -ArgumentList '--list' -Wait -PassThru
+          if ($run.ExitCode) { throw "programma start niet: $($run.ExitCode)" }
+          Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          if (Test-Path "$app\emulator.exe") { throw 'verwijderen werkt niet' }
+      - name: Installer (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p target/installer/emulator
+          cp target/release/emulator installer/install.sh assets/icon.png target/installer/emulator/
+          tar -C target/installer -czf target/installer/Emulator-linux.tar.gz emulator
+          export HOME=$(mktemp -d)
+          target/installer/emulator/install.sh
+          "$HOME/.local/bin/digifalk-emulator" --list
+          target/installer/emulator/install.sh --remove
+          test ! -e "$HOME/.local/bin/digifalk-emulator"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: target/release/${{ matrix.file }}
+          path: ${{ matrix.file }}
           if-no-files-found: error

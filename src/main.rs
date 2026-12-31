@@ -53,6 +53,7 @@ fn run() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Emulator")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).map_err(|e| e.to_string())?)
             .with_app_id("digifalk-emulator")
             .with_inner_size([1280.0, 800.0])
             .with_fullscreen(config.fullscreen && !windowed),
@@ -65,7 +66,7 @@ fn run() -> Result<(), String> {
 fn print_list(config: &Config) {
     let installed = engine::detect(config);
     println!("Map: {}", config.root.display());
-    for (id, shelf) in library::scan(&config.games_dir()) {
+    for (id, shelf) in library::merge(config.game_folders().iter().map(library::scan_folder)) {
         let Some(system) = systems::get(id).filter(|_| !shelf.games.is_empty()) else { continue };
         println!("\n{}", system.name);
         for game in &shelf.games {

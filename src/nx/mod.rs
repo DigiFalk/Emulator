@@ -1,23 +1,25 @@
-//! Onze eigen Switch-kern. Nu: processor, geheugen, NRO-lader en de eerste systeemaanroepen.
+//! Onze eigen Switch-kern: processor, geheugen, systeemdiensten en beeld voor zelfgemaakte programma's.
 
 pub mod cpu;
+pub mod display;
 pub mod fp;
+mod fs;
+pub mod input;
+mod ipc;
+mod kernel;
 pub mod mem;
+mod services;
 pub mod simd;
 
-use cpu::{Cpu, Stop};
-use mem::Memory;
-use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+pub use display::Frame;
+pub use input::Pad;
+pub use kernel::{Host, Machine};
 
-const CODE: u64 = 0x8_0000_0000;
-const HEAP: u64 = 0x10_0000_0000;
-const STACK: u64 = 0x20_0000_0000;
-const TLS: u64 = 0x30_0000_0000;
-const STACK_SIZE: usize = 1 << 20;
-const MAX_HEAP: u64 = 0x1_0000_0000;
-const PAGE: usize = 0x1000;
+use cpu::Stop;
+use std::fmt;
+use std::path::PathBuf;
+
+const PAGE: u64 = mem::PAGE;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Format {
@@ -43,6 +45,7 @@ pub enum Error {
     Svc { number: u16, pc: u64 },
     Cpu { stop: Stop, pc: u64 },
     Break(u64),
+    Display(String),
 }
 
 impl fmt::Display for Error {
@@ -55,109 +58,40 @@ impl fmt::Display for Error {
                 write!(f, "Ongeldig geheugen bij {}: {:#x} (adres {pc:#x})", if m.write { "schrijven" } else { "lezen" }, m.addr)
             }
             Error::Cpu { stop, pc } => write!(f, "Het programma stopte: {stop:?} (adres {pc:#x})"),
+            Error::Display(why) => f.write_str(why),
             Error::Break(reason) => write!(f, "Het programma meldde zelf een fout ({reason:#x})"),
         }
     }
 }
 
-pub struct Machine {
-    pub cpu: Cpu,
-    pub mem: Memory,
-    pub instructions: u64,
-}
-
 impl Machine {
-    pub fn load_nro(file: &[u8]) -> Result<Self, Error> {
+    /// Laadt een zelfgemaakt programma. `sd` is de map die als geheugenkaart dient.
+    pub fn load_nro(file: &[u8], sd: PathBuf) -> Result<Self, Error> {
         if identify(file) != Some(Format::Nro) {
             return Err(Error::BadFile("geen NRO"));
         }
-        let word = |off: usize| -> Result<usize, Error> {
+        let word = |off: usize| -> Result<u64, Error> {
             let b = file.get(off..off + 4).ok_or(Error::BadFile("te kort"))?;
-            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
         };
-        let mut mem = Memory::default();
-        let mut previous_end = 0;
+        let mut machine = Machine::new(sd, romfs(file, word(0x18)? as usize));
         let bss = word(0x38)?;
-        for (header, last) in [(0x20, false), (0x28, false), (0x30, true)] {
-            let (offset, size) = (word(header)?, word(header + 4)?);
-            let mut data = offset
-                .checked_add(size)
-                .and_then(|end| file.get(offset..end))
-                .ok_or(Error::BadFile("onderdeel valt buiten het bestand"))?
-                .to_vec();
-            if offset % PAGE != 0 || offset < previous_end || bss > 1 << 30 {
+        for (i, perm) in kernel::SEGMENTS.into_iter().enumerate() {
+            let (offset, size) = (word(0x20 + i * 8)?, word(0x24 + i * 8)?);
+            let data = file.get(offset as usize..(offset + size) as usize).ok_or(Error::BadFile("onderdeel valt buiten het bestand"))?;
+            let total = (size + if i == 2 { bss } else { 0 }).next_multiple_of(PAGE);
+            if offset % PAGE != 0 || total > 1 << 30 || !machine.load_segment(offset, data, total, perm) {
                 return Err(Error::BadFile("ongeldige indeling"));
             }
-            data.resize((size + if last { bss } else { 0 }).next_multiple_of(PAGE), 0);
-            previous_end = offset + data.len();
-            if !data.is_empty() {
-                mem.map(CODE + offset as u64, data, last);
-            }
         }
-        mem.map(STACK, vec![0; STACK_SIZE], true);
-        mem.map(TLS, vec![0; PAGE], true);
-        let mut cpu = Cpu { pc: CODE, sp: STACK + STACK_SIZE as u64, tpidrro: TLS, ..Default::default() };
-        cpu.x[1] = 0x8000; // handle van de hoofdthread
-        Ok(Self { cpu, mem, instructions: 0 })
+        Ok(machine)
     }
+}
 
-    /// Draait tot het programma klaar is, `stop` waar wordt of er iets misgaat.
-    pub fn run(&mut self, stop: &AtomicBool, mut output: impl FnMut(&[u8])) -> Result<(), Error> {
-        while !stop.load(Ordering::Relaxed) {
-            let (done, event) = self.cpu.run(&mut self.mem, 100_000);
-            self.instructions += done;
-            match event {
-                None => {}
-                Some(Stop::Svc(number)) => {
-                    if self.svc(number, &mut output)? {
-                        return Ok(());
-                    }
-                }
-                Some(stop) => return Err(Error::Cpu { stop, pc: self.cpu.pc }),
-            }
-        }
-        Ok(())
-    }
-
-    /// Geeft `true` als het programma wil stoppen.
-    fn svc(&mut self, number: u16, output: &mut impl FnMut(&[u8])) -> Result<bool, Error> {
-        const OK: u64 = 0;
-        const INVALID_SIZE: u64 = 0xCA01;
-        let pc = self.cpu.pc - 4;
-        let x = &mut self.cpu.x;
-        match number {
-            0x01 => {
-                // SetHeapSize
-                let size = x[1];
-                if !size.is_multiple_of(0x20_0000) || size > MAX_HEAP {
-                    x[0] = INVALID_SIZE;
-                } else {
-                    (x[0], x[1]) = (OK, HEAP);
-                    self.mem.resize(HEAP, size as usize);
-                }
-            }
-            0x07 => return Ok(true), // ExitProcess
-            0x0B => {
-                // SleepThread; hoogstens 100 ms per keer, zodat stoppen blijft werken
-                let ns = (x[0] as i64).max(0) as u64;
-                std::thread::sleep(Duration::from_nanos(ns.min(100_000_000)));
-                if ns > 100_000_000 {
-                    x[0] = ns - 100_000_000;
-                    self.cpu.pc = pc;
-                }
-            }
-            0x10 => x[0] = 0, // GetCurrentProcessorNumber
-            0x1E => self.cpu.x[0] = self.cpu.ticks(),
-            0x26 => return Err(Error::Break(x[0])),
-            0x27 => {
-                // OutputDebugString
-                let (addr, len) = (x[0], x[1] as usize);
-                let text = self.mem.slice(addr, len).map_err(|f| Error::Cpu { stop: f.into(), pc })?;
-                output(text);
-                self.cpu.x[0] = OK;
-            }
-            _ => return Err(Error::Svc { number, pc }),
-        }
-        Ok(false)
-    }
+/// Bestanden die achter het programma zijn geplakt.
+fn romfs(file: &[u8], end: usize) -> Option<Vec<u8>> {
+    let assets = file.get(end..).filter(|a| a.starts_with(b"ASET"))?;
+    let long = |at: usize| Some(u64::from_le_bytes(assets.get(at..at + 8)?.try_into().ok()?) as usize);
+    let (offset, size) = (long(0x28)?, long(0x30)?);
+    assets.get(offset..offset.checked_add(size)?).filter(|d| !d.is_empty()).map(<[u8]>::to_vec)
 }

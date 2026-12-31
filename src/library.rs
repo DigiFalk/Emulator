@@ -1,3 +1,5 @@
+use crate::config::Folder;
+use crate::storage;
 use crate::systems::{self, System};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -7,9 +9,11 @@ pub struct Game {
     pub name: String,
     pub path: PathBuf,
     pub title_id: Option<u64>,
+    /// Staat op het netwerk of in de cloud: eerst kopiëren.
+    pub copy_first: bool,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Shelf {
     pub games: Vec<Game>,
     /// Switch-updates en -DLC: geen losse games, maar te installeren in de engine.
@@ -20,17 +24,59 @@ pub struct Shelf {
 
 const MAX_DEPTH: usize = 5;
 
-pub fn scan(games_dir: &Path) -> BTreeMap<&'static str, Shelf> {
-    let mut shelves: BTreeMap<&'static str, Shelf> = BTreeMap::new();
+pub type Shelves = BTreeMap<&'static str, Shelf>;
+
+/// Doorzoekt één map: met submappen per console, of zelf de map van één console ("D:\\Switch").
+pub fn scan_folder(folder: &Folder) -> Shelves {
+    let mut shelves = scan(&folder.path);
+    if shelves.is_empty() {
+        let name = folder.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if let Some(system) = systems::from_folder(&name) {
+            let mut files = Vec::new();
+            walk(&folder.path, MAX_DEPTH, &mut files);
+            add_files(system, files, shelves.entry(system.id).or_default());
+        }
+    }
+    let copy_first = folder.copy_first.unwrap_or_else(|| storage::is_remote(&folder.path));
+    shelves.values_mut().flat_map(|s| &mut s.games).for_each(|g| g.copy_first = copy_first);
+    sort(&mut shelves);
+    shelves
+}
+
+/// Voegt de vondsten van meerdere mappen samen.
+pub fn merge(all: impl IntoIterator<Item = Shelves>) -> Shelves {
+    let mut out = Shelves::new();
+    for (id, shelf) in all.into_iter().flatten() {
+        let into = out.entry(id).or_default();
+        into.games.extend(shelf.games);
+        into.addons.extend(shelf.addons);
+        into.compressed += shelf.compressed;
+    }
+    for shelf in out.values_mut() {
+        // Dezelfde map kan twee keer in de lijst staan, bijvoorbeeld via een bovenliggende map.
+        let mut seen = HashSet::new();
+        shelf.games.retain(|g| seen.insert(g.path.clone()));
+        shelf.addons.sort();
+        shelf.addons.dedup();
+    }
+    sort(&mut out);
+    out
+}
+
+fn sort(shelves: &mut Shelves) {
+    for shelf in shelves.values_mut() {
+        shelf.games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.path.clone()));
+    }
+}
+
+fn scan(games_dir: &Path) -> Shelves {
+    let mut shelves = Shelves::new();
     for entry in std::fs::read_dir(games_dir).into_iter().flatten().flatten() {
         if let Some(system) = systems::from_folder(&entry.file_name().to_string_lossy()) {
             let mut files = Vec::new();
             walk(&entry.path(), MAX_DEPTH, &mut files);
             add_files(system, files, shelves.entry(system.id).or_default());
         }
-    }
-    for shelf in shelves.values_mut() {
-        shelf.games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.path.clone()));
     }
     shelves
 }
@@ -74,7 +120,7 @@ fn add_files(system: &System, files: Vec<PathBuf>, shelf: &mut Shelf) {
             shelf.addons.push(path);
             continue;
         }
-        shelf.games.push(Game { name: clean_name(&stem), path, title_id });
+        shelf.games.push(Game { name: clean_name(&stem), path, title_id, copy_first: false });
     }
 }
 
@@ -147,12 +193,19 @@ mod tests {
         put("ps1/Game (Disc 2).cue", "");
         put("onbekend/x.nsp", "");
 
-        let shelves = scan(tmp.path());
+        let shelves = scan_folder(&Folder { path: tmp.path().into(), copy_first: Some(true) });
+        assert!(shelves["switch"].games.iter().all(|g| g.copy_first));
         let switch = &shelves["switch"];
         assert_eq!(switch.games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["alpha", "Beta"]);
         assert_eq!((switch.addons.len(), switch.compressed), (2, 1));
         assert_eq!(shelves["ps1"].games.len(), 1);
         assert_eq!(shelves.len(), 2);
+
+        // Een extra map die zelf van één console is, en die dubbel gevonden wordt.
+        let single = || scan_folder(&Folder { path: tmp.path().join("Nintendo Switch"), copy_first: None });
+        let all = merge([single(), shelves, single()]);
+        assert_eq!((all["switch"].games.len(), all["switch"].addons.len(), all["ps1"].games.len()), (2, 2, 1));
+        assert_eq!(all["switch"].games[0].name, "alpha");
     }
 
     #[test]
