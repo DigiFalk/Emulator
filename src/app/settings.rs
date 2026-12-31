@@ -118,12 +118,11 @@ impl App {
 
     /// Eén stap terug: van een onderdeel naar het menu, van het menu naar de games.
     fn settings_back(&mut self) {
+        let menu = self.rows(Page::Main);
         match &mut self.settings {
             Some(settings) if settings.page != Page::Main => {
-                let from = settings.page;
+                settings.row = menu.iter().position(|r| *r == Row::Open(settings.page)).unwrap_or(0);
                 settings.page = Page::Main;
-                settings.row = self.rows(Page::Main).iter().position(|r| *r == Row::Open(from)).unwrap_or(0);
-                // Opnieuw opgezocht omdat `rows` de rest van het programma nodig had.
             }
             _ => self.settings = None,
         }

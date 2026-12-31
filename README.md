@@ -58,6 +58,7 @@ Emulator/
   games/ps1/ ...     één map per console
   bios/              BIOS voor RetroArch-consoles
   engines/           losse emulators voor de andere consoles
+  switch/            eigen keys (keys/prod.keys) en firmware (firmware/)
   switch-sd/         de geheugenkaart voor Switch-homebrew
 ```
 
@@ -69,6 +70,12 @@ eerste start naar de eigen schijf gekopieerd, zodat het spel daar niet op hoeft 
 clouddienst doet het programma niet zelf: de app van die dienst moet de map tonen.
 
 Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
+
+## Keys en firmware van je Switch
+
+Onder **Instellingen > Switch: keys en firmware** kies je je eigen `prod.keys` en daarna je firmware, als
+zipbestand of als map met `.nca`-bestanden. Het programma controleert of ze bij elkaar passen en toont
+de versie. Alles blijft op je apparaat. De kern kan er nog geen commerciële games mee starten.
 
 ## Bediening
 
@@ -82,12 +89,14 @@ Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
 | Y | F5 | vernieuwen |
 | Select | F2 | instellingen |
 | Start | Escape | afsluiten |
+| | F11 of Alt+Enter | volledig scherm of venster met taakbalk |
 
-De controllers van de handheld en losse controllers worden vanzelf gevonden. Onder **Instellingen**
-kies je per Switch-knop een andere knop; dat wordt per type controller onthouden.
+De controllers van de handheld en losse controllers worden vanzelf gevonden. Onder **Instellingen >
+Controllerknoppen** en **Instellingen > Toetsenbord** kies je per Switch-knop een andere knop of toets;
+voor controllers wordt dat per type onthouden.
 
 In een Switch-programma zijn alle knoppen voor het spel. **Select + Start** (of Escape) brengt je terug
-naar de lijst. Toetsenbord: X, Z, S, A = A, B, X, Y; Q, W = L, R; 1, 2 = ZL, ZR; Enter = plus;
+naar de lijst. Standaardtoetsen: X, Z, S, A = A, B, X, Y; Q, W = L, R; 1, 2 = ZL, ZR; Enter = plus;
 Backspace = min.
 
 ## Instellingen

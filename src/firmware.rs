@@ -98,7 +98,7 @@ impl Store {
         };
         let _ = fs::remove_dir_all(staging); // rest van een afgebroken poging
         fs::create_dir_all(staging).map_err(failed)?;
-        if source.is_dir() { job.from_folder(source, staging) } else { job.from_zip(source, staging) }.map_err(failed)?;
+        if source.is_dir() { job.copy_folder(source, staging) } else { job.copy_zip(source, staging) }.map_err(failed)?;
         if !has_ncas(staging) {
             return Err("Hier zit geen firmware in: er zijn geen .nca-bestanden gevonden".into());
         }
@@ -184,7 +184,7 @@ struct Job {
 }
 
 impl Job {
-    fn from_folder(&self, source: &Path, target: &Path) -> io::Result<()> {
+    fn copy_folder(&self, source: &Path, target: &Path) -> io::Result<()> {
         let files = ncas(source);
         let sizes = files.iter().map(|f| Ok(fs::metadata(f)?.len())).collect::<io::Result<Vec<_>>>()?;
         self.expect(sizes.iter().sum())?;
@@ -195,7 +195,7 @@ impl Job {
         Ok(())
     }
 
-    fn from_zip(&self, source: &Path, target: &Path) -> io::Result<()> {
+    fn copy_zip(&self, source: &Path, target: &Path) -> io::Result<()> {
         let mut zip = zip::ZipArchive::new(io::BufReader::new(File::open(source)?))
             .map_err(|_| io::Error::other("dit is geen geldig zipbestand"))?;
         let mut found = Vec::new();
