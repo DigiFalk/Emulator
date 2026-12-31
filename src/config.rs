@@ -32,6 +32,8 @@ pub struct Config {
     pub folders: Vec<Folder>,
     /// Eigen knopindeling per controller.
     pub buttons: crate::gamepad::Layouts,
+    /// Eigen toetsen: naam van de Switch-knop naar naam van de toets.
+    pub keyboard: BTreeMap<String, String>,
     pub engines: BTreeMap<String, EngineOverride>,
     /// Per game (pad) gekozen engine.
     pub game_engine: BTreeMap<String, String>,
@@ -46,6 +48,7 @@ impl Default for Config {
             cache_gb: 50,
             folders: Vec::new(),
             buttons: BTreeMap::new(),
+            keyboard: BTreeMap::new(),
             engines: BTreeMap::new(),
             game_engine: BTreeMap::new(),
         }
@@ -90,6 +93,10 @@ impl Config {
     }
     pub fn bios_dir(&self) -> PathBuf {
         self.root.join("bios")
+    }
+    /// Eigen keys en firmware van de gebruiker.
+    pub fn switch_store(&self) -> crate::firmware::Store {
+        crate::firmware::Store { dir: self.root.join("switch") }
     }
     /// Map die programma's als de geheugenkaart van de Switch zien.
     pub fn switch_sd_dir(&self) -> PathBuf {

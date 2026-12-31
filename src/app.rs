@@ -1,6 +1,9 @@
-use crate::config::{Config, Folder};
+mod settings;
+
+use crate::config::Config;
+use crate::firmware;
 use crate::engine::{self, Installed};
-use crate::gamepad::{self, Action, BUTTONS};
+use crate::gamepad::{self, Action};
 use crate::launch;
 use crate::library::{self, Game, Shelves};
 use crate::nx::display::{HEIGHT, WIDTH};
@@ -14,6 +17,7 @@ use std::process::Child;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
+use settings::Settings;
 use std::time::{Duration, Instant};
 
 const BG: Color32 = Color32::from_rgb(16, 18, 24);
@@ -47,45 +51,9 @@ struct Copying {
     copy: storage::Copy,
 }
 
-/// Regel in het instellingenscherm.
-#[derive(Clone, Copy, PartialEq)]
-enum Row {
-    Root,
-    Folder(usize),
-    AddFolder,
-    Button(usize),
-    ResetButtons,
-}
-
-struct Settings {
-    row: usize,
-    /// We wachten op een knop voor deze Switch-knop, tot dit moment.
-    waiting: Option<(usize, Instant)>,
-}
-
-/// Toetsen voor wie zonder controller speelt.
-const GAME_KEYS: [(Key, u64); 16] = [
-    (Key::X, button::A),
-    (Key::Z, button::B),
-    (Key::S, button::X),
-    (Key::A, button::Y),
-    (Key::Q, button::L),
-    (Key::W, button::R),
-    (Key::Num1, button::ZL),
-    (Key::Num2, button::ZR),
-    (Key::Enter, button::PLUS),
-    (Key::Backspace, button::MINUS),
-    (Key::F, button::STICK_L),
-    (Key::G, button::STICK_R),
-    (Key::ArrowLeft, button::LEFT),
-    (Key::ArrowUp, button::UP),
-    (Key::ArrowRight, button::RIGHT),
-    (Key::ArrowDown, button::DOWN),
-];
 /// Samen ingedrukt: terug naar de spellenlijst.
 const LEAVE: u64 = button::PLUS | button::MINUS;
 
-const CAPTURE_TIME: Duration = Duration::from_secs(8);
 const MAX_TEXT: usize = 64 * 1024;
 
 pub struct App {
@@ -97,6 +65,7 @@ pub struct App {
     scan: Option<Receiver<(PathBuf, Shelves)>>,
     copying: Option<Copying>,
     settings: Option<Settings>,
+    importing: Option<firmware::Import>,
     /// Wat er mis is met de gekozen game; het bestand lezen we daarvoor maar één keer.
     problem: Option<(PathBuf, Option<String>)>,
     installed: Installed,
@@ -136,6 +105,7 @@ impl App {
             scan: None,
             copying: None,
             settings: None,
+            importing: None,
             problem: None,
             installed: Installed::new(),
             system: 0,
@@ -305,201 +275,16 @@ impl App {
         self.save();
     }
 
-    fn rows(&self) -> Vec<Row> {
-        let mut rows = vec![Row::Root];
-        rows.extend((0..self.config.folders.len()).map(Row::Folder));
-        rows.push(Row::AddFolder);
-        if self.controllers.active.lock().unwrap().is_some() {
-            rows.extend((0..BUTTONS.len()).map(Row::Button));
-            rows.push(Row::ResetButtons);
-        }
-        rows
-    }
-
-    fn open_settings(&mut self) {
-        self.settings = Some(Settings { row: 0, waiting: None });
-        self.scroll_to_selection = true;
-    }
-
-    fn act_settings(&mut self, action: Action, ctx: &egui::Context) {
-        let rows = self.rows();
-        let Some(settings) = &mut self.settings else { return };
-        settings.row = settings.row.min(rows.len() - 1);
-        if let Some((target, _)) = settings.waiting {
-            if let Action::Captured(code) = action {
-                settings.waiting = None;
-                self.set_button(target, Some(code));
-            }
-            return;
-        }
-        let row = rows[settings.row];
-        match action {
-            Action::Up => settings.row = settings.row.saturating_sub(1),
-            Action::Down => settings.row = (settings.row + 1).min(rows.len() - 1),
-            Action::Accept => self.change(row, ctx),
-            Action::SwitchEngine => self.remove(row, ctx),
-            Action::Back | Action::Settings | Action::Menu => self.settings = None,
-            _ => {}
-        }
-        self.scroll_to_selection = true;
-    }
-
-    fn change(&mut self, row: Row, ctx: &egui::Context) {
-        match row {
-            Row::Root => self.pick_root(ctx),
-            Row::Folder(i) => {
-                let copy = &mut self.config.folders[i].copy_first;
-                *copy = match copy {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
-                };
-                self.save();
-                self.rescan(ctx);
-            }
-            Row::AddFolder => {
-                let Some(path) = rfd::FileDialog::new().set_title("Map met games").pick_folder() else { return };
-                if self.config.game_folders().iter().all(|f| f.path != path) {
-                    self.config.folders.push(Folder { path, copy_first: None });
-                    self.save();
-                    self.rescan(ctx);
-                }
-            }
-            Row::Button(i) => {
-                if let Some(settings) = &mut self.settings {
-                    settings.waiting = Some((i, Instant::now() + CAPTURE_TIME));
-                    self.controllers.capture.store(true, Ordering::Relaxed);
-                }
-            }
-            Row::ResetButtons => self.set_button(0, None),
-        }
-    }
-
-    /// Haalt een map uit de lijst; de bestanden zelf blijven staan.
-    fn remove(&mut self, row: Row, ctx: &egui::Context) {
-        if let Row::Folder(i) = row {
-            self.config.folders.remove(i);
-            self.save();
-            self.rescan(ctx);
-        }
-    }
-
-    /// Past de indeling van de laatst gebruikte controller aan; zonder code terug naar standaard.
-    fn set_button(&mut self, target: usize, code: Option<u32>) {
-        let Some(info) = self.controllers.active.lock().unwrap().clone() else { return };
-        let mut layout = self.config.buttons.remove(&info.key).unwrap_or_default();
-        match code {
-            Some(code) => info.assign(&mut layout, target, code),
-            None => layout.clear(),
-        }
-        if !layout.is_empty() {
-            self.config.buttons.insert(info.key, layout);
-        }
-        *self.controllers.layouts.lock().unwrap() = self.config.buttons.clone();
-        self.save();
-    }
-
-    fn settings_view(&mut self, ui: &mut egui::Ui) {
-        let rows = self.rows();
-        let Some(settings) = &mut self.settings else { return };
-        settings.row = settings.row.min(rows.len() - 1);
-        if settings.waiting.is_some_and(|(_, until)| Instant::now() >= until) {
-            settings.waiting = None;
-            self.controllers.capture.store(false, Ordering::Relaxed);
-        }
-        let (selected, waiting) = (settings.row, settings.waiting);
-        let info = self.controllers.active.lock().unwrap().clone();
-        let codes = info.as_ref().map(|i| i.codes(self.config.buttons.get(&i.key)));
-        let (mut clicked, mut removed, mut close) = (None, None, false);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Instellingen").size(26.0).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Terug (B)").clicked());
-        });
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (i, row) in rows.iter().enumerate() {
-                if i == 0 {
-                    ui.label(RichText::new("Mappen met games: eigen schijf, SD-kaart, netwerk of cloud").color(MUTED));
-                }
-                if *row == Row::Button(0) {
-                    ui.add_space(14.0);
-                    let name = info.as_ref().map_or("", |i| &i.name);
-                    ui.label(RichText::new(format!("Knoppen in Switch-games: {name}")).color(MUTED));
-                }
-                let (title, value) = match row {
-                    Row::Root => ("Hoofdmap".into(), self.config.root.display().to_string()),
-                    Row::Folder(f) => {
-                        let folder = &self.config.folders[*f];
-                        let copy = match folder.copy_first {
-                            None => "eerst kopiëren: automatisch",
-                            Some(true) => "eerst kopiëren: altijd",
-                            Some(false) => "eerst kopiëren: nooit",
-                        };
-                        (folder.path.display().to_string(), copy.into())
-                    }
-                    Row::AddFolder => ("+ Map toevoegen".into(), String::new()),
-                    Row::Button(b) => {
-                        let value = match (waiting, &info, &codes) {
-                            (Some((w, _)), ..) if w == *b => "druk nu op een knop…".into(),
-                            (_, Some(info), Some(codes)) => info.describe(codes[*b]),
-                            _ => String::new(),
-                        };
-                        (BUTTONS[*b].1.into(), value)
-                    }
-                    Row::ResetButtons => ("Standaardknoppen terugzetten".into(), String::new()),
-                };
-                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width() - 14.0, 44.0), Sense::click());
-                let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                painter.rect_filled(rect, CornerRadius::same(8), if response.hovered() { CARD.gamma_multiply(1.3) } else { CARD });
-                if i == selected {
-                    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(3.0, WARN), egui::StrokeKind::Inside);
-                }
-                let mut right = rect.right_center() - vec2(14.0, 0.0);
-                if matches!(row, Row::Folder(_)) {
-                    let button = egui::Rect::from_center_size(rect.right_center() - vec2(86.0, 0.0), vec2(152.0, 34.0));
-                    if ui.put(button, egui::Button::new("Weghalen (X)")).clicked() {
-                        removed = Some(*row);
-                    }
-                    right.x = button.left() - 14.0;
-                }
-                painter.text(rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(17.0), TEXT);
-                painter.text(right, Align2::RIGHT_CENTER, value, FontId::proportional(16.0), MUTED);
-                if i == selected && self.scroll_to_selection {
-                    response.scroll_to_me(Some(Align::Center));
-                }
-                if response.clicked() {
-                    clicked = Some((i, *row));
-                }
-            }
-            if info.is_none() {
-                ui.add_space(14.0);
-                ui.label(RichText::new("Geen controller gevonden. Zodra er een is, kun je hier de knoppen aanpassen.").color(MUTED));
-            }
-        });
-        self.scroll_to_selection = false;
-        if waiting.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
-            return;
-        }
-        let ctx = ui.ctx().clone();
-        if let Some(row) = removed {
-            self.remove(row, &ctx);
-        } else if let Some((i, row)) = clicked {
-            if let Some(settings) = &mut self.settings {
-                settings.row = i;
-            }
-            self.change(row, &ctx);
-        }
-        if close {
-            self.settings = None;
-        }
-    }
-
     fn act(&mut self, action: Action, ctx: &egui::Context) {
         if let Some(copying) = &self.copying {
             if action == Action::Back {
                 copying.copy.stop.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        if let Some(import) = &self.importing {
+            if action == Action::Back {
+                import.stop.store(true, Ordering::Relaxed);
             }
             return;
         }
@@ -554,11 +339,12 @@ impl App {
     /// Geeft knoppen en aanraking door aan het lopende programma en haalt het nieuwste beeld op.
     fn play(&mut self, ctx: &egui::Context) {
         let mut pad = *self.controllers.pad.lock().unwrap();
+        let keys = settings::game_keys(&self.config);
         let Some(own) = &mut self.session else { return };
         let Some(session) = &own.session else { return };
         let mut leave = false;
         ctx.input(|i| {
-            pad.buttons |= GAME_KEYS.iter().filter(|(k, _)| i.key_down(*k)).map(|(_, b)| b).sum::<u64>();
+            pad.buttons |= keys.iter().filter(|(k, _)| i.key_down(*k)).fold(0, |all, (_, b)| all | b);
             leave = i.key_pressed(Key::Escape);
             pad.touch = i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten().filter(|p| own.area.contains(*p)).map(|p| {
                 let at = (p - own.area.min) / own.area.size();
@@ -694,7 +480,7 @@ impl App {
     fn footer(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             let list = [("A", "Spelen"), ("X", "Andere engine"), ("Y", "Vernieuwen"), ("LB/RB", "Console"), ("Select", "Instellingen"), ("Start", "Afsluiten")];
-            let settings = [("A", "Wijzigen"), ("X", "Map weghalen"), ("B", "Terug")];
+            let settings = [("A", "Kiezen"), ("B", "Terug")];
             for (key, text) in if self.settings.is_some() { &settings[..] } else { &list[..] } {
                 ui.label(RichText::new(*key).strong());
                 ui.label(RichText::new(*text).color(MUTED));
@@ -706,6 +492,10 @@ impl App {
                 }
                 if ui.button("Instellingen").clicked() {
                     self.open_settings();
+                }
+                let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                if ui.button(if full { "Venster" } else { "Volledig scherm" }).clicked() {
+                    self.toggle_fullscreen(&ui.ctx().clone());
                 }
                 if self.scan.is_some() {
                     ui.label(RichText::new("Zoeken…").color(MUTED));
@@ -819,7 +609,19 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(Copying { game, copy }) = &self.copying {
+        if let Some(import) = &self.importing {
+            let (done, total) = (import.done.load(Ordering::Relaxed) as f32, import.total.load(Ordering::Relaxed) as f32);
+            egui::Modal::new(egui::Id::unique("import")).show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(RichText::new("Firmware wordt toegevoegd en gecontroleerd").size(20.0));
+                ui.add_space(8.0);
+                ui.add(egui::ProgressBar::new(done / total.max(1.0)));
+                ui.add_space(8.0);
+                if ui.button("Stoppen (B)").clicked() {
+                    import.stop.store(true, Ordering::Relaxed);
+                }
+            });
+        } else if let Some(Copying { game, copy }) = &self.copying {
             let (done, total) = (copy.done.load(Ordering::Relaxed) as f64, copy.total.load(Ordering::Relaxed) as f64);
             const GB: f64 = 1e9;
             egui::Modal::new(egui::Id::unique("copy")).show(ctx, |ui| {
@@ -869,7 +671,12 @@ impl eframe::App for App {
         if self.session.as_ref().is_some_and(|s| s.session.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(8));
         }
+        self.poll_import(ctx);
         let mut actions: Vec<Action> = self.pad.try_iter().collect();
+        if ctx.input(|i| i.key_pressed(Key::F11) || i.modifiers.alt && i.key_pressed(Key::Enter)) {
+            self.toggle_fullscreen(ctx);
+        }
+        let taken = self.capture_key(ctx);
         const KEYS: [(Key, Action); 12] = [
             (Key::F2, Action::Settings),
             (Key::ArrowUp, Action::Up),
@@ -884,7 +691,7 @@ impl eframe::App for App {
             (Key::E, Action::SwitchEngine),
             (Key::Escape, Action::Menu),
         ];
-        ctx.input(|i| actions.extend(KEYS.iter().filter(|(k, _)| i.key_pressed(*k)).map(|(_, a)| *a)));
+        ctx.input(|i| actions.extend(KEYS.iter().filter(|_| !taken && !i.modifiers.alt).filter(|(k, _)| i.key_pressed(*k)).map(|(_, a)| *a)));
         if self.ignore_until.is_some_and(|t| Instant::now() < t) {
             return;
         }

@@ -8,6 +8,7 @@ pub mod input;
 mod ipc;
 mod kernel;
 pub mod mem;
+pub mod nca;
 mod services;
 pub mod simd;
 

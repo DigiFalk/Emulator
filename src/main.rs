@@ -56,6 +56,8 @@ fn run() -> Result<(), String> {
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).map_err(|e| e.to_string())?)
             .with_app_id("digifalk-emulator")
             .with_inner_size([1280.0, 800.0])
+            // In een venster vullen we het scherm, maar blijven titelbalk en taakbalk zichtbaar.
+            .with_maximized(!config.fullscreen && !windowed)
             .with_fullscreen(config.fullscreen && !windowed),
         ..Default::default()
     };
