@@ -18,3 +18,7 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 strip = true
+
+# De kern is zonder optimalisatie te traag om te testen.
+[profile.dev.package.emulator]
+opt-level = 2

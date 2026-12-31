@@ -27,6 +27,16 @@ struct Running {
     since: Instant,
 }
 
+/// Programma in onze eigen kern, met wat het heeft geschreven.
+struct Own {
+    name: String,
+    session: Option<launch::Session>,
+    text: String,
+    status: String,
+}
+
+const MAX_TEXT: usize = 64 * 1024;
+
 pub struct App {
     config: Config,
     config_path: PathBuf,
@@ -36,6 +46,7 @@ pub struct App {
     game: usize,
     scroll_to_selection: bool,
     running: Option<Running>,
+    session: Option<Own>,
     message: Option<String>,
     confirm_quit: bool,
     paused: Arc<AtomicBool>,
@@ -65,6 +76,7 @@ impl App {
             game: 0,
             scroll_to_selection: false,
             running: None,
+            session: None,
             message: None,
             confirm_quit: false,
             paused,
@@ -103,14 +115,24 @@ impl App {
         }
     }
 
-    fn launch(&mut self) {
+    fn launch(&mut self, ctx: &egui::Context) {
         let system = self.current();
         let Some(game) = self.games().get(self.game).cloned() else { return };
+        if launch::own_core(system) {
+            let ctx = ctx.clone();
+            match launch::start_own(&game.path, move || ctx.request_repaint()) {
+                Ok(session) => {
+                    self.session = Some(Own { name: game.name, session: Some(session), text: String::new(), status: "Bezig…".into() });
+                }
+                Err(e) => self.message = Some(e),
+            }
+            return;
+        }
         let Some(choice) = launch::choose(&self.config, system, &game, &self.installed) else {
             self.message = Some(engine::missing_text(system, &self.installed));
             return;
         };
-        match launch::start(&self.config, system, &choice, &game.path) {
+        match launch::start(&self.config, &choice, &game.path) {
             Ok(child) => {
                 self.paused.store(true, Ordering::Relaxed);
                 self.running = Some(Running { child, name: game.name, since: Instant::now() });
@@ -143,6 +165,12 @@ impl App {
             }
             return;
         }
+        if self.session.is_some() {
+            if action == Action::Back {
+                self.close_session();
+            }
+            return;
+        }
         if self.message.is_some() {
             if matches!(action, Action::Accept | Action::Back) {
                 self.message = None;
@@ -155,13 +183,53 @@ impl App {
             Action::Down => self.game = (self.game + 1).min(count.saturating_sub(1)),
             Action::PrevSystem => self.select_system((self.system + SYSTEMS.len() - 1) % SYSTEMS.len()),
             Action::NextSystem => self.select_system((self.system + 1) % SYSTEMS.len()),
-            Action::Accept => self.launch(),
+            Action::Accept => self.launch(ctx),
             Action::Rescan => self.rescan(),
             Action::SwitchEngine => self.switch_engine(),
             Action::Menu => self.confirm_quit = true,
             Action::Back => {}
         }
         self.scroll_to_selection = true;
+    }
+
+    fn close_session(&mut self) {
+        if let Some(session) = self.session.take().and_then(|own| own.session) {
+            session.stop.store(true, Ordering::Relaxed);
+            let _ = session.result.join();
+        }
+    }
+
+    fn poll_session(&mut self) {
+        let Some(own) = &mut self.session else { return };
+        let Some(session) = &own.session else { return };
+        let finished = session.result.is_finished();
+        own.text.extend(session.text.try_iter());
+        if own.text.len() > MAX_TEXT {
+            let from = own.text.ceil_char_boundary(own.text.len() - MAX_TEXT);
+            own.text.drain(..from);
+        }
+        if finished {
+            own.status = match own.session.take().map(|s| s.result.join()) {
+                Some(Ok(Err(e))) => e,
+                Some(Err(_)) => "Interne fout in de kern".into(),
+                _ => "Klaar".into(),
+            };
+        }
+    }
+
+    fn session_view(&mut self, ui: &mut egui::Ui) {
+        let Some(own) = &self.session else { return };
+        ui.label(RichText::new(&own.name).size(26.0).strong());
+        ui.label(RichText::new(&own.status).color(if own.session.is_some() { MUTED } else { WARN }));
+        ui.add_space(10.0);
+        let close = ui.button("Terug (B)").clicked();
+        ui.add_space(10.0);
+        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            ui.label(RichText::new(&own.text).monospace().size(16.0));
+        });
+        if close {
+            self.close_session();
+        }
     }
 
     fn poll_game(&mut self, ctx: &egui::Context) {
@@ -257,20 +325,28 @@ impl App {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(system.name).size(26.0).strong());
+            if launch::own_core(system) {
+                ui.label(RichText::new("eigen kern, in ontwikkeling").color(MUTED));
+            }
             if let Some(engine) = choice.as_ref().and_then(|c| engine::get(c.engine)) {
                 ui.label(RichText::new(format!("via {}", engine.name)).color(MUTED));
             }
         });
-        for problem in launch::problems(&self.config, system, choice.as_ref(), &self.installed) {
+        let problem = match &selected {
+            Some(game) => launch::problem(system, game, choice.as_ref(), &self.installed),
+            None if launch::own_core(system) => None,
+            None => choice.is_none().then(|| engine::missing_text(system, &self.installed)),
+        };
+        if let Some(problem) = problem {
             ui.label(RichText::new(problem).color(WARN));
         }
         if let Some(shelf) = self.shelves.get(system.id) {
             if !shelf.addons.is_empty() {
-                let text = format!("{} updates/DLC gevonden: installeer die één keer in de engine", shelf.addons.len());
+                let text = format!("{} updates/DLC gevonden", shelf.addons.len());
                 ui.label(RichText::new(text).color(MUTED));
             }
             if shelf.compressed > 0 {
-                let text = format!("{} .nsz/.xcz overgeslagen: zet die eerst om naar .nsp/.xci", shelf.compressed);
+                let text = format!("{} gecomprimeerde bestanden (.nsz/.xcz) overgeslagen", shelf.compressed);
                 ui.label(RichText::new(text).color(WARN));
             }
         }
@@ -336,7 +412,7 @@ impl App {
         if let Some(i) = clicked {
             // Eerste tik kiest, tweede tik start: voorkomt per ongeluk starten op een touchscreen.
             if self.game == i {
-                self.launch();
+                self.launch(ui.ctx());
             } else {
                 self.game = i;
             }
@@ -373,6 +449,10 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_game(ctx);
+        self.poll_session();
+        if self.session.as_ref().is_some_and(|s| s.session.is_some()) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let mut actions: Vec<Action> = self.pad.try_iter().collect();
         const KEYS: [(Key, Action); 11] = [
             (Key::ArrowUp, Action::Up),
@@ -401,6 +481,10 @@ impl eframe::App for App {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| ui.label(RichText::new(text).size(24.0)));
             });
+            return;
+        }
+        if self.session.is_some() {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(24)).show(ui, |ui| self.session_view(ui));
             return;
         }
         let side = egui::Frame::new().fill(SIDE).inner_margin(12);

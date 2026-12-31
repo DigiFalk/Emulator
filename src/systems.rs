@@ -14,6 +14,9 @@ pub struct System {
     pub color: [u8; 3],
 }
 
+/// Deze console draait op onze eigen kern in `nx`.
+pub const OWN_CORE: &str = "eigen";
+
 macro_rules! sys {
     ($id:literal, $name:literal, $aliases:expr, $ext:expr, $eng:expr, $needs:literal, $color:expr) => {
         System { id: $id, name: $name, aliases: &$aliases, extensions: &$ext, engines: &$eng, needs: $needs, color: $color }
@@ -22,7 +25,7 @@ macro_rules! sys {
 
 pub const SYSTEMS: &[System] = &[
     sys!("switch", "Nintendo Switch", ["nintendoswitch", "ns", "nx"], ["nsp", "xci", "nro"],
-        ["eden", "citron", "ryujinx"], "prod.keys en firmware van je eigen Switch", [230, 57, 70]),
+        [OWN_CORE], "", [230, 57, 70]),
     sys!("wiiu", "Wii U", ["nintendowiiu"], ["wua", "wud", "wux", "rpx"], ["cemu"], "keys.txt in de Cemu-map (niet nodig voor .rpx)", [0, 150, 199]),
     sys!("wii", "Wii", ["nintendowii"], ["rvz", "wbfs", "iso", "wia"], ["dolphin"], "", [72, 202, 228]),
     sys!("gamecube", "GameCube", ["gc", "ngc", "nintendogamecube"], ["rvz", "iso", "gcm", "ciso", "gcz"], ["dolphin"], "", [106, 90, 205]),

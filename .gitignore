@@ -1,1 +1,15 @@
 /target
+__pycache__/
+
+# Nooit keys, firmware, BIOS of games in de repository
+*.keys
+*.nca
+*.nsp
+*.xci
+*.nsz
+*.xcz
+*.tik
+*.cert
+/bios/
+/games/
+/firmware/

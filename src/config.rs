@@ -18,8 +18,6 @@ pub struct Config {
     /// Map met daarin `games/`, `bios/` en `engines/`.
     pub root: PathBuf,
     pub fullscreen: bool,
-    /// Zet eenmalig de anti-stotter-instellingen van de Switch-engine aan (met back-up).
-    pub tune: bool,
     pub engines: BTreeMap<String, EngineOverride>,
     /// Per game (pad) gekozen engine.
     pub game_engine: BTreeMap<String, String>,
@@ -31,7 +29,6 @@ impl Default for Config {
         Self {
             root: home.join("Emulator"),
             fullscreen: true,
-            tune: true,
             engines: BTreeMap::new(),
             game_engine: BTreeMap::new(),
         }
@@ -83,7 +80,7 @@ impl Config {
         for system in crate::systems::SYSTEMS.iter().filter(|s| !present.contains(&s.id)) {
             std::fs::create_dir_all(games.join(system.id))?;
         }
-        std::fs::create_dir_all(self.bios_dir().join("switch"))?;
+        std::fs::create_dir_all(self.bios_dir())?;
         std::fs::create_dir_all(self.engines_dir())
     }
 }

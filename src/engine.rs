@@ -22,9 +22,6 @@ macro_rules! eng {
 }
 
 pub const ENGINES: &[Engine] = &[
-    eng!("eden", "Eden", ["eden"], Some("dev.eden_emu.eden"), ["-f", "-g", "{rom}"]),
-    eng!("citron", "Citron", ["citron", "citron-neo"], None, ["-f", "-g", "{rom}"]),
-    eng!("ryujinx", "Ryujinx", ["ryujinx"], Some("io.github.ryubing.Ryujinx"), ["--fullscreen", "{rom}"]),
     eng!("cemu", "Cemu", ["cemu"], Some("info.cemu.Cemu"), ["-f", "-g", "{rom}"]),
     eng!("dolphin", "Dolphin", ["dolphin", "dolphin-emu"], Some("org.DolphinEmu.dolphin-emu"),
         ["-b", "-C", "Dolphin.Display.Fullscreen=True", "-e", "{rom}"]),
@@ -60,8 +57,10 @@ pub fn detect(config: &Config) -> Installed {
             .or_else(|| local.iter().find(|p| matches(engine, p)).cloned())
             .or_else(|| {
                 path_dirs.iter().find_map(|dir| {
-                    let names = engine.names.iter().copied().chain(["Ryujinx"].into_iter().filter(|_| engine.id == "ryujinx"));
-                    names
+                    engine
+                        .names
+                        .iter()
+                        .copied()
                         .chain(engine.flatpak)
                         .map(|n| dir.join(if cfg!(windows) { format!("{n}.exe") } else { n.to_string() }))
                         .find(|p| p.is_file())
@@ -80,7 +79,7 @@ fn matches(engine: &Engine, path: &Path) -> bool {
         return file.strip_suffix(".exe").is_some_and(|n| engine.names.contains(&n));
     }
     if let Some(stem) = file.strip_suffix(".appimage") {
-        // Bijv. "Eden-Linux-v1.2-amd64.AppImage"
+        // Bijv. "Cemu-2.6-x86_64.AppImage"
         return engine.names.iter().any(|n| {
             stem.strip_prefix(n).is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
         });
@@ -166,7 +165,7 @@ mod tests {
     #[test]
     fn every_system_has_known_engines() {
         for s in systems::SYSTEMS {
-            for e in s.engines {
+            for e in s.engines.iter().filter(|e| **e != systems::OWN_CORE) {
                 assert!(get(e.split(':').next().unwrap()).is_some(), "{e}");
             }
         }
@@ -176,27 +175,27 @@ mod tests {
     fn finds_engine_in_folder_and_builds_command() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = Config { root: tmp.path().into(), ..Default::default() };
-        let dir = config.engines_dir().join("mijn eden");
+        let dir = config.engines_dir().join("mijn cemu");
         fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join(if cfg!(windows) { "eden.exe" } else { "Eden-Linux-v1-amd64.AppImage" });
+        let exe = dir.join(if cfg!(windows) { "cemu.exe" } else { "Cemu-2.6-x86_64.AppImage" });
         fs::write(&exe, "").unwrap();
-        fs::write(dir.join(if cfg!(windows) { "eden-cli.exe" } else { "eden-cli" }), "").unwrap();
+        fs::write(dir.join(if cfg!(windows) { "cemu-cli.exe" } else { "cemu-cli" }), "").unwrap();
 
-        let choice = choices(systems::get("switch").unwrap(), &detect(&config)).remove(0);
-        assert_eq!((choice.engine, &choice.exe), ("eden", &exe));
-        let rom = Path::new("map met spaties/Spel.nsp");
-        assert_eq!(arguments(&config, &choice, rom, Path::new("")), ["-f", "-g", "map met spaties/Spel.nsp"]);
+        let choice = choices(systems::get("wiiu").unwrap(), &detect(&config)).remove(0);
+        assert_eq!((choice.engine, &choice.exe), ("cemu", &exe));
+        let rom = Path::new("map met spaties/Spel.wua");
+        assert_eq!(arguments(&config, &choice, rom, Path::new("")), ["-f", "-g", "map met spaties/Spel.wua"]);
 
-        config.engines.insert("eden".into(), EngineOverride { path: None, args: Some(vec!["--game={rom}".into()]) });
-        assert_eq!(arguments(&config, &choice, Path::new("a.nsp"), Path::new("")), ["--game=a.nsp"]);
+        config.engines.insert("cemu".into(), EngineOverride { path: None, args: Some(vec!["--game={rom}".into()]) });
+        assert_eq!(arguments(&config, &choice, Path::new("a.wua"), Path::new("")), ["--game=a.wua"]);
     }
 
     #[cfg(not(windows))]
     #[test]
     fn appimage_names_need_a_boundary() {
-        let eden = get("eden").unwrap();
-        assert!(matches(eden, Path::new("eden.AppImage")));
-        assert!(!matches(eden, Path::new("edenberg.AppImage")));
-        assert!(!matches(eden, Path::new("eden-cli")));
+        let cemu = get("cemu").unwrap();
+        assert!(matches(cemu, Path::new("cemu.AppImage")));
+        assert!(!matches(cemu, Path::new("cemuberg.AppImage")));
+        assert!(!matches(cemu, Path::new("cemu-cli")));
     }
 }

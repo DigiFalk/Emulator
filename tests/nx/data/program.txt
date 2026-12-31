@@ -1,0 +1,10 @@
+Hallo van de eigen Switch-kern!
+crc32    00000000463470a0
+sorteren e19c73815798e2d7
+matrix   c00e28ecfaaf447e
+floats   40e07a4700000000
+vectoren 03f576e2000002e8
+recursie 000000000000b520
+switch   9eb85b7e4f99dbef
+delen    fffffa051cc73cd5
+atomics  0000000000001356
