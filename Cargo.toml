@@ -1,0 +1,20 @@
+[package]
+name = "emulator"
+version = "0.1.0"
+edition = "2021"
+description = "Eén programma voor al je game-backups, gemaakt voor handhelds"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+gilrs = "0.11"
+rfd = "0.17"
+dirs = "7"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
