@@ -559,7 +559,16 @@ impl Engine3d {
 
     /// Voert de verzamelde tekenopdracht uit.
     pub fn flush(&mut self, chip: &mut Chip) {
-        if let Some(draw) = self.draw.take() {
+        if let Some(mut draw) = self.draw.take() {
+            // De vorm kan ook los ingesteld staan, met een iets andere nummering.
+            if self.regs[0x652] & 1 != 0 {
+                draw.topology = match self.regs[0x65C] {
+                    0 => draw.topology,
+                    1 => 0,
+                    2 => 1,
+                    other => other,
+                };
+            }
             chip.renderer.draw(chip.mem, chip.space, chip.gaps, self, draw);
         }
     }

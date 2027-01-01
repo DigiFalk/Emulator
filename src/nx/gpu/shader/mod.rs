@@ -738,6 +738,9 @@ impl<'a> Translator<'a> {
                 self.two_preds(o, p);
                 Ok(())
             }
+            (0x5B, 0xD0) => self.lea(o, form),
+            (0x5B, 0xD8) if form == Form::Reg => self.lea_high(o, form, bits(o, 28, 5), bit(o, 37), bit(o, 38)),
+            (0x18..=0x1B, _) => self.lea_high(o, Form::Const, bits(o, 51, 5), bit(o, 56), bit(o, 57)),
             (0x5B, 0xE0) => {
                 let (a, b, c) = (self.reg(o >> 8), self.reg(o >> 20), self.reg(o >> 39));
                 let v = self.table(bits(o, 28, 8), a, b, c);
@@ -843,6 +846,11 @@ impl<'a> Translator<'a> {
                 Ok(())
             }
             (0x50, 0xB0) => Ok(()),
+            (0x50, 0x98 | 0xA0) => self.flags_to(o, sub == 0xA0),
+            (0x5C, 0xE8) if form == Form::Imm => self.preds_to_reg(o),
+            (0x5C, 0xF0) if form == Form::Imm => self.reg_to_preds(o),
+            // MEMBAR en CCTL: volgorde en tussenopslag van geheugen; wij lezen alleen.
+            (0xEF, 0x98 | 0x60 | 0x80) => Ok(()),
             (0x50, 0xF8) => self.quad_add(o),
             (0xEF, 0x40) => self.local(o, false),
             (0xEF, 0x50) => self.local(o, true),
@@ -878,6 +886,104 @@ impl<'a> Translator<'a> {
             (0xDF, 0x58 | 0x60) => self.tmml(o, sub == 0x60),
             _ => Err("shader-instructie nog niet gebouwd".into()),
         }
+    }
+
+    /// LEA: een verschoven waarde bij een andere optellen.
+    fn lea(&mut self, o: u64, form: Form) -> R<()> {
+        if bits(o, 48, 3) != 7 || bit(o, 46) {
+            return Err("LEA met predicaat of onthouden".into());
+        }
+        let (a, b, by) = (self.reg(o >> 8), self.b_int(o, form)?, self.u(bits(o, 39, 5)));
+        let a = self.negate(a, bit(o, 45));
+        let a = self.uop(op::SHIFT_LEFT_LOGICAL, &[a, by]);
+        self.add(o, a, b, (false, false), false, bit(o, 47), false)
+    }
+
+    /// LEA.HI: de bovenste helft daarvan, met de hoge helft van de waarde apart.
+    fn lea_high(&mut self, o: u64, form: Form, by: u32, neg: bool, extended: bool) -> R<()> {
+        if bits(o, 48, 3) != 7 || extended {
+            return Err("LEA.HI met predicaat of onthouden".into());
+        }
+        let (mut low, mut high, b) = (self.reg(o >> 8), self.reg(o >> 39), self.b_int(o, form)?);
+        if neg {
+            // Min over 64 bits: omkeren en er één bij; die loopt alleen door als de lage helft nul is.
+            let (zero, one) = (self.u(0), self.u(1));
+            let empty = self.bop(op::I_EQUAL, &[low, zero]);
+            let carry = self.select(self.t.u32, empty, one, zero);
+            let flipped = self.invert(high, true);
+            (low, high) = (self.negate(low, true), self.uop(op::I_ADD, &[flipped, carry]));
+        }
+        if by > 0 {
+            let (up, down) = (self.u(by), self.u(32 - by));
+            let (x, y) = (self.uop(op::SHIFT_LEFT_LOGICAL, &[high, up]), self.uop(op::SHIFT_RIGHT_LOGICAL, &[low, down]));
+            high = self.uop(op::BITWISE_OR, &[x, y]);
+        }
+        self.add(o, high, b, (false, false), false, bit(o, 47), false)
+    }
+
+    /// CSET en CSETP: een voorwaarde op de rekenvlaggen naar een register of predicaat.
+    fn flags_to(&mut self, o: u64, to_pred: bool) -> R<()> {
+        let (zero, negative) = (self.flag(0), self.flag(1));
+        let not_zero = self.bop(op::LOGICAL_NOT, &[zero]);
+        let positive = self.bop(op::LOGICAL_NOT, &[negative]);
+        let test = match bits(o, 8, 5) {
+            0 => self.truth(false),
+            1 | 9 => self.bop(op::LOGICAL_AND, &[negative, not_zero]),
+            2 | 10 => zero,
+            3 | 11 => self.bop(op::LOGICAL_OR, &[negative, zero]),
+            4 | 12 => self.bop(op::LOGICAL_AND, &[positive, not_zero]),
+            5 | 13 => not_zero,
+            6 | 14 => self.bop(op::LOGICAL_OR, &[positive, zero]),
+            15 => self.truth(true),
+            _ => return Err("CSET met deze voorwaarde".into()),
+        };
+        let (with, how) = (self.pred(bits(o, 39, 4)), bits(o, 45, 2));
+        let v = self.logic(how, test, with);
+        if to_pred {
+            let not = self.bop(op::LOGICAL_NOT, &[test]);
+            let other = self.logic(how, not, with);
+            self.set_pred(bits(o, 3, 3), v);
+            self.set_pred(bits(o, 0, 3), other);
+            return Ok(());
+        }
+        let (yes, no) = (self.u(if bit(o, 44) { 1f32.to_bits() } else { u32::MAX }), self.u(0));
+        let v = self.select(self.t.u32, v, yes, no);
+        self.finish_int(o, v, bit(o, 47));
+        Ok(())
+    }
+
+    /// P2R: predicaten als bits in één byte van een register.
+    fn preds_to_reg(&mut self, o: u64) -> R<()> {
+        if bit(o, 40) {
+            return Err("P2R van de rekenvlaggen".into());
+        }
+        let (mask, first) = (bits(o, 20, 7), bits(o, 41, 2) * 8);
+        let (mut all, zero) = (self.u(0), self.u(0));
+        for i in (0..7).filter(|i| mask >> i & 1 != 0) {
+            let (p, one) = (self.pred(i), self.u(1 << i));
+            let v = self.select(self.t.u32, p, one, zero);
+            all = self.uop(op::BITWISE_OR, &[all, v]);
+        }
+        let (old, at, len) = (self.reg(o >> 8), self.u(first), self.u(8));
+        let v = self.uop(op::BIT_FIELD_INSERT, &[old, all, at, len]);
+        self.set(o, v);
+        Ok(())
+    }
+
+    /// R2P: het omgekeerde.
+    fn reg_to_preds(&mut self, o: u64) -> R<()> {
+        if bit(o, 40) {
+            return Err("R2P naar de rekenvlaggen".into());
+        }
+        let (mask, first) = (bits(o, 20, 7), bits(o, 41, 2) * 8);
+        let (v, zero) = (self.reg(o >> 8), self.u(0));
+        for i in (0..7).filter(|i| mask >> i & 1 != 0) {
+            let one = self.u(1 << (first + i));
+            let one = self.uop(op::BITWISE_AND, &[v, one]);
+            let p = self.bop(op::I_NOT_EQUAL, &[one, zero]);
+            self.set_pred(i, p);
+        }
+        Ok(())
     }
 
     fn finish_int(&mut self, o: u64, v: u32, cc: bool) {
@@ -2538,4 +2644,38 @@ struct Sample {
     how: How,
     offset: Option<[i32; 3]>,
     compare: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Losse instructies, die elk te vertalen moeten zijn. Met `HRG_SPIRV=map` ook om te controleren met `spirv-val`.
+    #[test]
+    fn translates_single_instructions() {
+        let list: [(&str, u64); 11] = [
+            ("lea", 0x5BD7_0200_0037_0201),
+            ("lea_min_cc", 0x36D7_A200_0037_0201),
+            ("lea_const", 0x4BD7_0200_0037_0201),
+            ("lea_high", 0x5BDF_0220_4037_0201),
+            ("lea_high_const", 0x1927_0200_0037_0201),
+            ("cset", 0x5098_0380_0007_0F01),
+            ("csetp", 0x50A0_0380_0007_0207),
+            ("p2r", 0x38E8_0200_07F7_0201),
+            ("r2p", 0x38F0_0200_07F7_0200),
+            ("membar", 0xEF98_0000_0007_0000),
+            ("isetp", 0x5B66_0380_0037_0207),
+        ];
+        for (name, op) in list {
+            // Eén regel volgorde, dan drie instructies.
+            let code = [0, op, 0xE300_0000_0007_000F, 0];
+            let mut header = [0; HEADER];
+            header[18] = 15;
+            let made = translate(Stage::Fragment, &header, |pc| code.get(pc as usize / 8).copied(), &Options::default());
+            let made = made.unwrap_or_else(|e| panic!("{name}: {e}"));
+            if let Ok(dir) = std::env::var("HRG_SPIRV") {
+                std::fs::write(format!("{dir}/{name}.spv"), made.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            }
+        }
+    }
 }
