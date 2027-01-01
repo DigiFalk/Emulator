@@ -4,6 +4,7 @@
 //! Switch kiest zijn belangrijkste thread die verder kan, net als op het echte apparaat.
 
 use super::cpu::{Cpu, Stop};
+use super::jit::Jit;
 use super::display::{Display, Frame};
 use super::input::{self, Pad};
 use super::ipc::{self, Message, Reply};
@@ -200,6 +201,8 @@ struct Thread {
 pub struct Machine {
     pub mem: Memory,
     pub instructions: u64,
+    /// Vertaler; `None` als de processor of het systeem hem niet aankan.
+    jit: Option<Jit>,
     threads: Vec<Option<Thread>>,
     current: usize,
     os: Os,
@@ -261,6 +264,7 @@ impl Machine {
         let mut machine = Self {
             mem,
             instructions: 0,
+            jit: Jit::new(),
             threads: Vec::new(),
             current: 0,
             os,
@@ -316,6 +320,11 @@ impl Machine {
         self.os.display.frames
     }
 
+    /// Zet de vertaler uit: veel trager, maar handig om te vergelijken.
+    pub fn interpret_only(&mut self) {
+        self.jit = None;
+    }
+
     /// Slaat de instructie over waarop `run` is gestopt (voor tests).
     pub fn skip_instruction(&mut self) {
         self.cpu().pc += 4;
@@ -340,7 +349,10 @@ impl Machine {
             let mut budget = SLICE;
             loop {
                 let thread = self.threads[slot].as_mut().expect("lopende thread");
-                let (done, event) = thread.cpu.run(&mut self.mem, budget);
+                let (done, event) = match &mut self.jit {
+                    Some(jit) => jit.run(&mut thread.cpu, &mut self.mem, budget),
+                    None => thread.cpu.run(&mut self.mem, budget),
+                };
                 self.instructions += done;
                 budget = budget.saturating_sub(done);
                 let flow = match event {
@@ -360,7 +372,7 @@ impl Machine {
             }
             if let Some(thread) = &mut self.threads[slot] {
                 // Een andere kern kan het geheugen veranderd hebben als deze weer aan de beurt is.
-                thread.cpu.exclusive = None;
+                thread.cpu.clear_exclusive();
             }
         }
         Ok(())

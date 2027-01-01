@@ -12,34 +12,50 @@ impl<F: FnMut(&[u8])> Host for Text<F> {
     }
 }
 
+fn load(file: &[u8]) -> Result<Machine, Error> {
+    Machine::load_nro(file, std::env::temp_dir().join("bestaat-niet"))
+}
+
 fn run(file: &[u8], output: impl FnMut(&[u8])) -> Result<(), Error> {
-    Machine::load_nro(file, std::env::temp_dir().join("bestaat-niet"))?.run(&AtomicBool::new(false), &mut Text(output))
+    load(file)?.run(&AtomicBool::new(false), &mut Text(output))
+}
+
+/// Eerst met de vertaler, dan met alleen de interpreter.
+fn both(file: &[u8], mut check: impl FnMut(Machine)) {
+    check(load(file).unwrap());
+    let mut machine = load(file).unwrap();
+    machine.interpret_only();
+    check(machine);
 }
 
 #[test]
 fn programs_match_reference() {
     for nro in [&include_bytes!("nx/data/program-O0.nro")[..], include_bytes!("nx/data/program-O2.nro"), include_bytes!("nx/data/program-O3.nro")] {
-        let mut out = Vec::new();
-        run(nro, |t| out.extend_from_slice(t)).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), include_str!("nx/data/program.txt"));
+        both(nro, |mut machine| {
+            let mut out = Vec::new();
+            machine.run(&AtomicBool::new(false), &mut Text(|t: &[u8]| out.extend_from_slice(t))).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), include_str!("nx/data/program.txt"));
+        });
     }
 }
 
 #[test]
 fn every_instruction_matches_reference() {
     let expected = include_bytes!("nx/data/fuzz.hash");
-    let mut wrong = Vec::new();
-    let mut index = 0;
-    run(include_bytes!("nx/data/fuzz.nro"), |record| {
-        let hash = record.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01B3));
-        if (hash as u32).to_le_bytes() != expected[index * 4..index * 4 + 4] {
-            wrong.push(index);
-        }
-        index += 1;
-    })
-    .unwrap();
-    assert_eq!(index, expected.len() / 4);
-    assert!(wrong.is_empty(), "afwijkende instructies: {wrong:?}");
+    both(include_bytes!("nx/data/fuzz.nro"), |mut machine| {
+        let mut wrong = Vec::new();
+        let mut index = 0;
+        let mut check = Text(|record: &[u8]| {
+            let hash = record.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01B3));
+            if (hash as u32).to_le_bytes() != expected[index * 4..index * 4 + 4] {
+                wrong.push(index);
+            }
+            index += 1;
+        });
+        machine.run(&AtomicBool::new(false), &mut check).unwrap();
+        assert_eq!(index, expected.len() / 4);
+        assert!(wrong.is_empty(), "afwijkende instructies: {wrong:?}");
+    });
 }
 
 /// Bedient het testprogramma: na een paar beelden een knop met stick en aanraking, dan afsluiten.

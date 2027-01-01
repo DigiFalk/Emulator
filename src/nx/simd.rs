@@ -41,7 +41,7 @@ fn fp_size(i: u32) -> Option<u32> {
     }
 }
 
-fn expand_fp(imm: u32, e: u32) -> u64 {
+pub(super) fn expand_fp(imm: u32, e: u32) -> u64 {
     let (sign, exp, frac) = ((imm >> 7) as u64, imm >> 6 & 1, (imm & 0x3F) as u64);
     if e == 64 {
         sign << 63 | (if exp != 0 { 0x3FC0 } else { 0x4000 }) << 48 | frac << 48
@@ -313,7 +313,7 @@ fn copy(cpu: &mut Cpu, i: u32, scalar: bool) -> Option<()> {
     Some(())
 }
 
-fn modified_imm(i: u32, d: u128) -> Option<u128> {
+pub(super) fn modified_imm(i: u32, d: u128) -> Option<u128> {
     let (q, op, cmode) = (bit(i, 30), bit(i, 29), bits(i, 15, 12));
     let imm = (bits(i, 18, 16) << 5 | bits(i, 9, 5)) as u64;
     if bit(i, 11) {

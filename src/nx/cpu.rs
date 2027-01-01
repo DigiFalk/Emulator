@@ -1,5 +1,5 @@
-//! ARMv8.0-A (AArch64) interpreter. Dit is de referentie: traag maar controleerbaar. Een
-//! latere vertaler naar x86-code moet exact dezelfde uitkomsten geven.
+//! ARMv8.0-A (AArch64) interpreter. Dit is de referentie: traag maar controleerbaar. De
+//! vertaler naar x86-code (`jit`) moet exact dezelfde uitkomsten geven.
 
 use super::mem::{Fault, Memory};
 use super::{fp, simd};
@@ -20,6 +20,8 @@ impl From<Fault> for Stop {
     }
 }
 
+/// Vaste indeling: vertaalde code leest en schrijft deze velden rechtstreeks.
+#[repr(C)]
 pub struct Cpu {
     pub x: [u64; 31],
     pub sp: u64,
@@ -33,7 +35,13 @@ pub struct Cpu {
     pub fpsr: u32,
     pub tpidr: u64,
     pub tpidrro: u64,
-    pub(super) exclusive: Option<(u64, u32)>,
+    /// Adres en grootte (0 = geen) van de laatste exclusieve leesactie.
+    pub(super) exclusive: u64,
+    pub(super) exclusive_size: u32,
+    /// Voor vertaalde code: hoeveel instructies er nog mogen, het geheugen en waarom hij stopte.
+    pub(super) left: i64,
+    pub(super) memory: *mut Memory,
+    pub(super) stop: Option<Stop>,
     pub(super) started: std::time::Instant,
 }
 
@@ -43,7 +51,8 @@ impl Default for Cpu {
     fn default() -> Self {
         Self {
             x: [0; 31], sp: 0, pc: 0, n: false, z: false, c: false, v: false, q: [0; 32],
-            fpcr: 0, fpsr: 0, tpidr: 0, tpidrro: 0, exclusive: None, started: std::time::Instant::now(),
+            fpcr: 0, fpsr: 0, tpidr: 0, tpidrro: 0, exclusive: 0, exclusive_size: 0,
+            left: 0, memory: std::ptr::null_mut(), stop: None, started: std::time::Instant::now(),
         }
     }
 }
@@ -70,7 +79,7 @@ fn ror(v: u64, n: u32, size: u32) -> u64 {
 }
 
 /// DecodeBitMasks uit de ARM-handleiding: (wmask, tmask).
-fn bit_masks(n: bool, imms: u32, immr: u32, logical: bool) -> Option<(u64, u64)> {
+pub(super) fn bit_masks(n: bool, imms: u32, immr: u32, logical: bool) -> Option<(u64, u64)> {
     let len = 31 - ((n as u32) << 6 | (!imms & 0x3F)).leading_zeros().min(31);
     if len < 1 {
         return None;
@@ -92,7 +101,14 @@ fn bit_masks(n: bool, imms: u32, immr: u32, logical: bool) -> Option<(u64, u64)>
     Some((w, t))
 }
 
+// SAFETY: `memory` wordt alleen gebruikt tijdens `Jit::run`, dat het zelf net heeft ingevuld.
+unsafe impl Send for Cpu {}
+
 impl Cpu {
+    pub fn clear_exclusive(&mut self) {
+        self.exclusive_size = 0;
+    }
+
     /// Register waarbij 31 nul betekent.
     #[inline(always)]
     pub fn r(&self, n: u32) -> u64 {
@@ -198,7 +214,7 @@ impl Cpu {
             0b1000 | 0b1001 => self.dp_imm(i).map(|_| next),
             0b1010 | 0b1011 => match self.branch(i, mem) {
                 Err(Stop::Svc(n)) => {
-                    self.exclusive = None;
+                    self.clear_exclusive();
                     self.pc = next;
                     Err(Stop::Svc(n))
                 }
@@ -341,7 +357,7 @@ impl Cpu {
         }
         if i & 0xFFFF_F01F == 0xD503_301F {
             if bits(i, 7, 5) == 2 {
-                self.exclusive = None;
+                self.clear_exclusive();
             }
             return Ok(()); // DSB, DMB, ISB: één thread, dus alles is al op volgorde
         }
@@ -391,7 +407,8 @@ impl Cpu {
         match i & 0xFFFF_FFE0 {
             0xD50B_7420 => mem.write(self.r(rt) & !63, &[0; 64])?, // DC ZVA
             // Cachebeheer: er is geen cache om bij te werken.
-            0xD50B_7A20 | 0xD50B_7B20 | 0xD50B_7E20 | 0xD50B_7520 => {}
+            0xD50B_7A20 | 0xD50B_7B20 | 0xD50B_7E20 => {}
+            0xD50B_7520 => mem.code_changed(self.r(rt)), // IC IVAU
             _ => return Err(Stop::Unknown(i)),
         }
         Ok(())
@@ -431,7 +448,7 @@ impl Cpu {
                 let (rt2, total) = (bits(i, 14, 10), if pair { size * 2 } else { size });
                 if load {
                     let v = mem.load(addr, total)?;
-                    self.exclusive = Some((addr, total));
+                    (self.exclusive, self.exclusive_size) = (addr, total);
                     if pair {
                         self.set(rt, v as u64 & ones(size * 8));
                         self.set(rt2, (v >> (size * 8)) as u64);
@@ -439,7 +456,8 @@ impl Cpu {
                         self.set(rt, v as u64);
                     }
                 } else {
-                    let ok = self.exclusive.take() == Some((addr, total));
+                    let ok = (self.exclusive, self.exclusive_size) == (addr, total);
+                    self.clear_exclusive();
                     if ok {
                         let mut v = self.r(rt) as u128;
                         if pair {

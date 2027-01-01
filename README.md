@@ -29,14 +29,14 @@ keys, BIOS of games. Die komen altijd van de gebruiker zelf, van eigen hardware 
 
 | Onderdeel | Stand |
 |---|---|
-| Processor (ARMv8, interpreter) | werkt; ontbreekt: crypto, verzadigend rekenen (deels), halve precisie, andere afrondingsmodi |
+| Processor (ARMv8: vertaler naar x86-code, met interpreter als maatstaf) | werkt; ontbreekt: crypto, verzadigend rekenen (deels), halve precisie, andere afrondingsmodi |
 | Geheugen en NRO-lader | werkt |
 | Systeemaanroepen en threads | wat eenvoudige homebrew nodig heeft |
 | Diensten (bestanden, invoer, scherm, klok) | de basis; de rest wordt gemeld in het logboek |
-| Beeld dat het programma zelf tekent | werkt, maar langzaam: 5 tot 30 beelden per seconde |
+| Beeld dat het programma zelf tekent | werkt; het testprogramma (1280x720, elk beeldpunt door de processor) haalt 57 beelden per seconde op een servercore van 2,6 GHz, met de interpreter 5 |
 | Grafische chip naar Vulkan | nog niet |
 | Geluid | nog niet |
-| Vertaler naar x86-code (nodig voor speelbare snelheid) | nog niet |
+| Processorkernen tegelijk laten draaien (nu doet één kern van de pc het werk van alle Switch-kernen) | nog niet |
 | Laden van .nsp/.xci met eigen keys | nog niet |
 
 De processor wordt per instructie vergeleken met qemu (Cortex-A57, het type in de Switch). De

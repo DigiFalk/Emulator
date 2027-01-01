@@ -54,6 +54,12 @@ pub struct Frame(u64);
 
 pub struct Memory {
     table: Vec<u64>,
+    /// Snelle weg voor vertaalde code, eerst voor lezen en dan voor schrijven: wat je bij een
+    /// gastadres optelt om het hostadres te krijgen. Nul betekent: neem de gewone weg.
+    fast: Vec<u64>,
+    /// Uit deze pagina's is code vertaald; verandert er een, dan gaat `code_version` omhoog.
+    code: Vec<u64>,
+    code_version: u64,
     used: Vec<u16>,
     chunks: Vec<*mut u8>,
     /// Vrije hostpagina's; de inhoud wordt bij hergebruik gewist.
@@ -67,7 +73,7 @@ unsafe impl Send for Memory {}
 
 impl Default for Memory {
     fn default() -> Self {
-        Self { table: vec![0; PAGES], used: vec![0; PAGES / BLOCK], chunks: Vec::new(), free: Vec::new(), fresh: 0, fresh_end: 0 }
+        Self { table: vec![0; PAGES], fast: vec![0; PAGES * 2], code: vec![0; PAGES / 64], code_version: 0, used: vec![0; PAGES / BLOCK], chunks: Vec::new(), free: Vec::new(), fresh: 0, fresh_end: 0 }
     }
 }
 
@@ -120,6 +126,47 @@ impl Memory {
             self.used[page / BLOCK] -= 1;
         }
         self.table[page] = entry;
+        self.refresh(page);
+    }
+
+    /// Werkt de snelle weg bij na elke verandering van een ingang.
+    fn refresh(&mut self, page: usize) {
+        let entry = self.table[page];
+        let delta = (entry & !META).wrapping_sub(page as u64 * PAGE);
+        for (half, need) in [R, W].into_iter().enumerate() {
+            self.fast[half * PAGES + page] = if entry & !META != 0 && entry & need != 0 { delta } else { 0 };
+        }
+        if self.code[page / 64] >> (page % 64) & 1 != 0 {
+            self.code_version += 1;
+        }
+    }
+
+    pub(super) fn fast_table(&self) -> *const u64 {
+        self.fast.as_ptr()
+    }
+    /// Afstand in bytes van de leestabel naar de schrijftabel.
+    pub(super) const WRITE_TABLE: i32 = (PAGES * 8) as i32;
+    pub(super) const PAGE_COUNT: i32 = PAGES as i32;
+
+    pub(super) fn code_version(&self) -> u64 {
+        self.code_version
+    }
+
+    pub(super) fn mark_code(&mut self, addr: u64) {
+        let page = (addr / PAGE) as usize;
+        self.code[page / 64] |= 1 << (page % 64);
+    }
+
+    pub(super) fn forget_code(&mut self) {
+        self.code.fill(0);
+    }
+
+    /// Het programma meldt dat er op dit adres andere code staat.
+    pub(super) fn code_changed(&mut self, addr: u64) {
+        let page = (addr / PAGE) as usize;
+        if self.code.get(page / 64).is_some_and(|c| c >> (page % 64) & 1 != 0) {
+            self.code_version += 1;
+        }
     }
 
     pub fn is_free(&self, addr: u64, size: u64) -> bool {
@@ -193,6 +240,7 @@ impl Memory {
         }
         for page in Self::pages(addr, size).unwrap() {
             self.table[page] = self.table[page] & !(R | W | X) | perm;
+            self.refresh(page);
         }
         true
     }
@@ -242,6 +290,7 @@ impl Memory {
     fn back(&mut self, page: usize) -> u64 {
         if self.table[page] & !META == 0 {
             self.table[page] |= self.new_frame();
+            self.refresh(page);
         }
         self.table[page] & !META
     }

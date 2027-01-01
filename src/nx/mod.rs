@@ -6,6 +6,7 @@ pub mod fp;
 mod fs;
 pub mod input;
 mod ipc;
+mod jit;
 mod kernel;
 pub mod mem;
 pub mod nca;
