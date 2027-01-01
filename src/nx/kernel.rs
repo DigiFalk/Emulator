@@ -9,6 +9,7 @@ use super::display::{Display, Frame};
 use super::gpu::Gpu;
 use super::input::{self, Pad};
 use super::ipc::{self, Message, Reply};
+use super::audio::{self, Audio};
 use super::game::Start;
 use super::mem::{self, Fault, Kind, Memory, PAGE, R, W, X};
 use super::nca::Source;
@@ -115,6 +116,7 @@ pub struct Os {
     next_handle: u32,
     pub display: Display,
     pub gpu: Gpu,
+    pub audio: Audio,
     /// Seint dat er een bericht van het systeem klaarstaat.
     pub messages: Event,
     queue: VecDeque<u32>,
@@ -175,6 +177,8 @@ impl Os {
 pub trait Host {
     fn text(&mut self, _bytes: &[u8]) {}
     fn frame(&mut self, _frame: Frame) {}
+    /// Het volgende stukje geluid, `audio::RATE` monsters per seconde.
+    fn sound(&mut self, _samples: &audio::Chunk) {}
     /// Hoeveel miljoensten langer een schermverversing moet duren om met het echte scherm gelijk te lopen.
     fn drift(&mut self) -> i32 {
         0
@@ -183,6 +187,9 @@ pub trait Host {
         Pad::default()
     }
 }
+
+/// Zoveel geluid halen we hooguit in.
+const MAX_SOUND_LAG: Duration = Duration::from_millis(60);
 
 enum Wait {
     Sleep,
@@ -234,6 +241,7 @@ pub struct Machine {
     /// Hoeveel daarvan in gebruik is.
     mapped: u64,
     next_input: Instant,
+    next_sound: Instant,
     samples: u64,
 }
 
@@ -271,6 +279,7 @@ impl Machine {
             next_handle: 0x7FFF,
             display: Display::default(),
             gpu: Gpu::default(),
+            audio: Audio::default(),
             messages: Event::new(false),
             queue: VecDeque::new(),
             sd,
@@ -306,6 +315,7 @@ impl Machine {
             reserved: start.reserved,
             mapped: 0,
             next_input: now,
+            next_sound: now,
             samples: 0,
         };
         assert!(machine.mem.map(MAIN_STACK, start.stack, Kind::Stack, R | W));
@@ -482,6 +492,7 @@ impl Machine {
             .flatten()
             .filter_map(|t| if let State::Waiting { until, .. } = t.state { until } else { None })
             .chain([self.next_refresh, self.next_input])
+            .chain(self.os.audio.active().then_some(self.next_sound))
             .min()
             .expect("altijd een schermverversing");
         std::thread::sleep(first.saturating_duration_since(Instant::now()));
@@ -494,6 +505,18 @@ impl Machine {
             self.next_input = now + INPUT;
             input::update(&mut self.mem, &self.os.input_pages, self.samples, &host.pad());
             self.samples += 1;
+        }
+        if now >= self.next_sound {
+            // Was de kern even druk, dan halen we het geluid in. Was er een pauze, dan niet.
+            if now - self.next_sound > MAX_SOUND_LAG {
+                self.next_sound = now;
+            }
+            while now >= self.next_sound {
+                self.next_sound += audio::PERIOD;
+                if let Some(chunk) = self.os.audio.next(&mut self.mem) {
+                    host.sound(&chunk);
+                }
+            }
         }
         if now >= self.next_refresh {
             // Achterstand niet inhalen, wel in hetzelfde ritme blijven.

@@ -34,13 +34,13 @@ keys, BIOS of games. Die komen altijd van de gebruiker zelf, van eigen hardware 
 | Processor (ARMv8: vertaler naar x86-code, met interpreter als maatstaf) | werkt; ontbreekt: crypto, verzadigend rekenen (deels), halve precisie, andere afrondingsmodi |
 | Geheugen en lader (NRO, NSO) | werkt |
 | Systeemaanroepen en threads | wat eenvoudige homebrew nodig heeft |
-| Diensten (bestanden, invoer, scherm, klok, opgeslagen voortgang, gebruiker) | wat een spel bij het opstarten nodig heeft, behalve geluid en lettertypen; wat ontbreekt staat in het logboek |
+| Diensten (bestanden, invoer, scherm, klok, opgeslagen voortgang, gebruiker) | wat een spel bij het opstarten nodig heeft, behalve lettertypen; wat ontbreekt staat in het logboek |
 | Beeld dat het programma zelf tekent | werkt; het testprogramma (1280x720, elk beeldpunt door de processor) haalt 57 beelden per seconde op een servercore van 2,6 GHz, met de interpreter 5 |
 | Vast beeldritme: standaard 30 beelden per seconde, altijd even lang in beeld (`src/pacer.rs`) | werkt |
 | Laadscherm: code vooraf vertalen en beelden op voorraad | werkt |
 | Grafische chip naar Vulkan (`src/nx/gpu`) | de basis werkt: opdrachten, shaders, texturen, dieptebuffer en doorschijnendheid. Ontbreekt: rekenshaders, geometrie- en tessellatieshaders, MSAA, ASTC-texturen |
 | Shaders vooraf omzetten in het laadscherm | nog niet |
-| Geluid | nog niet |
+| Geluid | los geluid en de mengtafel met stemmen, filters en verdelers werken. Nog niet: galm, echo, begrenzer en gecomprimeerde spraak (Opus) |
 | Processorkernen tegelijk laten draaien (nu doet één kern van de pc het werk van alle Switch-kernen) | nog niet |
 | Laden van .nsp/.xci met eigen keys | werkt met nagemaakte pakketten; nog niet met een echt spel getest. Kan nog niet: updates en DLC, 32-bits spellen, pakketten met weggelaten of gecomprimeerde delen |
 

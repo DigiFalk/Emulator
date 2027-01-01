@@ -10,6 +10,7 @@ pub mod library;
 pub mod network;
 pub mod nx;
 pub mod pacer;
+pub mod sound;
 pub mod storage;
 pub mod retro;
 pub mod systems;

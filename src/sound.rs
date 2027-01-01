@@ -4,14 +4,11 @@
 //! nooit gelijk met die van het scherm. Daarom houden we een kleine voorraad aan, en rekken we het
 //! geluid een fractie (hooguit 0,5%) op of krimpen het als die te klein of te groot wordt.
 
-use super::RATE;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// We spelen 60 beelden per seconde af, de console maakte er 59,73.
-const SPEEDUP: f64 = 60.0 / 59.7275;
 /// Voorraad in seconden.
 const STOCK: f64 = 0.045;
 
@@ -63,7 +60,8 @@ pub struct Sound {
 }
 
 impl Sound {
-    pub fn open(volume: u32) -> Result<Self, String> {
+    /// `source` is het aantal monsters dat de kern per seconde aanlevert.
+    pub fn open(source: f64, volume: u32) -> Result<Self, String> {
         let device = cpal::default_host().default_output_device().ok_or("geen geluidsapparaat gevonden")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?.config();
         let (rate, channels) = (config.sample_rate, config.channels as usize);
@@ -85,7 +83,7 @@ impl Sound {
             )
             .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { _stream: stream, queue, lost, resampler: Resampler::new(rate, volume) })
+        Ok(Self { _stream: stream, queue, lost, resampler: Resampler::new(source, rate, volume) })
     }
 
     pub fn push(&mut self, samples: &[[f32; 2]]) {
@@ -119,9 +117,9 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn new(rate: u32, volume: u32) -> Self {
+    fn new(source: f64, rate: u32, volume: u32) -> Self {
         Self {
-            step: RATE as f64 * SPEEDUP / rate as f64,
+            step: source / rate as f64,
             at: 0.0,
             past: [[0.0; 2]; 4],
             input: [0.0; 2],
@@ -162,12 +160,15 @@ impl Resampler {
 mod tests {
     use super::*;
 
+    const RATE: u32 = 65536;
+    const SOURCE: f64 = RATE as f64 * 60.0 / 59.7275;
+
     /// Een geluidskaart die 0,3% te snel of te langzaam loopt mag nooit zonder geluid komen te zitten.
     #[test]
     fn supply_follows_the_sound_card() {
         for (rate, off) in [(48000, 1.003), (48000, 0.997), (44100, 1.0), (96000, 1.002)] {
             let mut queue = Queue::default();
-            let mut resampler = Resampler::new(rate, 100);
+            let mut resampler = Resampler::new(SOURCE, rate, 100);
             let (mut made, mut heard, mut n) = (0.0f64, 0.0f64, 0u32);
             let mut all = Vec::new();
             for frame in 0..60 * 60 {

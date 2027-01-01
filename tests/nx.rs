@@ -237,3 +237,31 @@ fn formats_by_content() {
     assert_eq!(identify(&xci), Some(Format::Xci));
     assert_eq!(identify(b""), None);
 }
+
+/// Een programma met de echte libnx speelt los geluid en een stem door de mengtafel.
+#[test]
+fn sound_matches_what_the_program_plays() {
+    struct Ear(String, Vec<[f32; 2]>);
+    impl Host for Ear {
+        fn text(&mut self, bytes: &[u8]) {
+            self.0.push_str(std::str::from_utf8(bytes).unwrap());
+        }
+        fn sound(&mut self, samples: &emulator::nx::audio::Chunk) {
+            self.1.extend(samples);
+        }
+    }
+    let mut ear = Ear(String::new(), Vec::new());
+    let mut machine = load(include_bytes!("nx/data/sound.nro")).unwrap();
+    let result = machine.run(&AtomicBool::new(false), &mut ear);
+    assert!(result.is_ok(), "{result:?}\n{}", ear.0);
+    let gaps: Vec<_> = machine.gaps().collect();
+    assert!(gaps.is_empty(), "{gaps:?}");
+    // Eerst het losse geluid op 8000, dan de stem van 16000 op halve sterkte.
+    let loud: Vec<_> = ear.1.iter().filter(|s| s[0] != 0.0).collect();
+    assert_eq!(loud.len() / 100, 2 * 4800 / 100, "{}", loud.len());
+    let full = loud.iter().filter(|s| s.iter().all(|v| (v.abs() - 8000.0 / 32768.0).abs() < 1e-4)).count();
+    assert!(full > 9300, "{full}");
+    let turns = |side: usize| loud.windows(2).filter(|w| w[0][side].signum() != w[1][side].signum()).count();
+    assert!((395..=402).contains(&turns(0)) && (38..=42).contains(&turns(1)), "{} {}", turns(0), turns(1));
+    assert!(ear.0.contains("gespeeld 0 1") && ear.0.contains("stem klaar 1, op tijd 1"), "{}", ear.0);
+}

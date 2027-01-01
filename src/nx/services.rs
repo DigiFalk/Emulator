@@ -1,5 +1,6 @@
 //! De systeemdiensten die programma's via berichten aanspreken.
 
+use super::audio;
 use super::display::{HEIGHT, WIDTH};
 use super::gpu;
 use super::fs;
@@ -54,6 +55,7 @@ pub enum Service {
     Storage(Arc<dyn Source>),
     Fatal,
     System(system::Part),
+    Audio(audio::Part),
 }
 
 const LANGUAGE: u64 = u64::from_le_bytes(*b"en-US\0\0\0");
@@ -87,7 +89,7 @@ fn open(name: &str) -> Option<Service> {
         "nvdrv" | "nvdrv:a" | "nvdrv:s" | "nvdrv:t" => Service::Nv,
         "fsp-srv" => Service::FsProxy,
         "fatal:u" => Service::Fatal,
-        _ => return system::open(name),
+        _ => return system::open(name).or_else(|| audio::open(name)),
     })
 }
 
@@ -122,6 +124,7 @@ impl Service {
             Self::FsProxy | Self::FileSystem(_) | Self::File(..) | Self::Directory(_) | Self::Storage(_) => "fs",
             Self::Fatal => "fatal",
             Self::System(_) => "systeem",
+            Self::Audio(part) => part.name(),
         }
     }
 
@@ -164,6 +167,7 @@ impl Service {
             Self::Directory(entries) => Some(fs::directory(entries, mem, req)),
             Self::Storage(data) => Some(fs::storage(&**data, mem, req)),
             Self::System(part) => system::call(part, os, mem, req),
+            Self::Audio(part) => part.call(os, mem, req),
             Self::Fatal => {
                 os.fatal = Some(req.u32(0));
                 Some(ok())

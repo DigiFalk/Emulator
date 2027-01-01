@@ -4,7 +4,8 @@ use crate::firmware::Store;
 use crate::library::{Game, Place};
 use crate::network::{Remote, Watch};
 use crate::nx::{self, Format, Frame, Machine, Pad};
-use crate::retro::{self, Keys, Sound};
+use crate::retro::{self, Keys};
+use crate::sound::Sound;
 use crate::storage;
 use crate::systems::{System, OWN_CORE};
 use std::fs;
@@ -151,11 +152,12 @@ pub struct SwitchFiles {
     /// De map die het programma als geheugenkaart ziet.
     sd: PathBuf,
     saves: PathBuf,
+    volume: u32,
 }
 
 impl SwitchFiles {
     pub fn new(config: &Config) -> Self {
-        Self { store: config.switch_store(), sd: config.switch_sd_dir(), saves: config.saves_dir().join("switch") }
+        Self { store: config.switch_store(), sd: config.switch_sd_dir(), saves: config.saves_dir().join("switch"), volume: config.volume }
     }
 }
 
@@ -185,8 +187,10 @@ pub fn start_own(path: &Path, files: SwitchFiles, network: bool, fps: u32, wake:
         let prepared = (machine.compiled(), start.elapsed());
         done.store(RUNNING, Ordering::Relaxed);
         let start = Instant::now();
-        let result = machine.run(&stop, &mut link).map_err(|e| e.to_string());
-        let _ = write_report(&name, &machine, prepared, start.elapsed(), &result);
+        let mut host = Loud { link: &mut link, volume: files.volume, speaker: None };
+        let result = machine.run(&stop, &mut host).map_err(|e| e.to_string());
+        let sound = host.speaker.as_ref().map_or("niet gebruikt".into(), Speaker::report);
+        let _ = write_report(&name, &machine, prepared, start.elapsed(), &sound, &result);
         result
     });
     Session { text, frames, progress, drift, pad, result, stop, pause, watch }
@@ -323,11 +327,80 @@ impl RetroReport {
     }
 }
 
+/// De oude consoles maakten 59,73 beelden per seconde, wij tonen er 60.
+const RETRO_RATE: f64 = retro::RATE as f64 * RETRO_FPS as f64 / 59.7275;
+
+/// De luidspreker, die vanzelf terugkomt als het apparaat even weg was.
+struct Speaker {
+    source: f64,
+    volume: u32,
+    sound: Result<Sound, String>,
+    /// Wanneer we kijken of het apparaat er (nog) is.
+    check: Instant,
+    reopen: bool,
+}
+
+impl Speaker {
+    fn new(source: f64, volume: u32) -> Self {
+        // Zonder geluidsapparaat speelt het spel gewoon stil door.
+        let sound = if volume > 0 { Sound::open(source, volume) } else { Err("uit".into()) };
+        Self { source, volume, sound, check: Instant::now(), reopen: false }
+    }
+
+    fn push(&mut self, samples: &[[f32; 2]]) {
+        if let Ok(sound) = &mut self.sound {
+            sound.push(samples);
+        }
+        if self.check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.check = Instant::now();
+        if self.reopen {
+            self.sound = Sound::open(self.source, self.volume);
+            self.reopen = self.sound.is_err();
+        } else if self.sound.as_ref().is_ok_and(Sound::lost) {
+            self.reopen = true;
+            self.sound = Err("apparaat verdwenen".into());
+        }
+    }
+
+    fn report(&self) -> String {
+        match &self.sound {
+            Ok(sound) => format!("aan, {} keer onderbroken", sound.gaps()),
+            Err(e) => e.clone(),
+        }
+    }
+}
+
+/// Een Switch-spel met geluid. De luidspreker gaat pas open als het spel geluid maakt.
+struct Loud<'a, F> {
+    link: &'a mut Link<F>,
+    volume: u32,
+    speaker: Option<Speaker>,
+}
+
+impl<F: Fn()> nx::Host for Loud<'_, F> {
+    fn text(&mut self, bytes: &[u8]) {
+        self.link.text(bytes);
+    }
+    fn frame(&mut self, frame: Frame) {
+        self.link.frame(frame);
+    }
+    fn sound(&mut self, samples: &nx::audio::Chunk) {
+        self.speaker.get_or_insert_with(|| Speaker::new(nx::audio::RATE as f64, self.volume)).push(samples);
+    }
+    fn drift(&mut self) -> i32 {
+        self.link.drift()
+    }
+    fn pad(&mut self) -> Pad {
+        self.link.pad()
+    }
+}
+
 fn play_retro<F: Fn()>(core: &mut dyn retro::Core, file: &SaveFile, volume: u32, link: &mut Link<F>, report: &mut RetroReport) -> Result<(), String> {
     use nx::Host;
     // Zonder geluidsapparaat speelt het spel gewoon stil door.
-    let mut sound = if volume > 0 { Sound::open(volume) } else { Err("uit".into()) };
-    let mut reopen = false;
+    let mut sound = Speaker::new(RETRO_RATE, volume);
     let colors = retro::Colors::new(core.washed());
     let (width, height) = core.size();
     let (mut samples, mut unsaved, mut quiet) = (Vec::new(), None, 0);
@@ -339,17 +412,7 @@ fn play_retro<F: Fn()>(core: &mut dyn retro::Core, file: &SaveFile, volume: u32,
         core.frame(keys);
         samples.clear();
         core.take_sound(&mut samples);
-        if let Ok(sound) = &mut sound {
-            sound.push(&samples);
-        }
-        if report.frames.is_multiple_of(RETRO_FPS as u64) && sound.as_ref().is_ok_and(Sound::lost) {
-            reopen = true;
-            sound = Err("apparaat verdwenen".into());
-        }
-        if reopen && report.frames.is_multiple_of(2 * RETRO_FPS as u64) {
-            sound = Sound::open(volume);
-            reopen = sound.is_err();
-        }
+        sound.push(&samples);
         link.frame(Frame { width, height, pixels: colors.convert(core.screen()) });
         report.slowest = report.slowest.max(begin.elapsed());
         report.frames += 1;
@@ -379,19 +442,16 @@ fn play_retro<F: Fn()>(core: &mut dyn retro::Core, file: &SaveFile, volume: u32,
         file.store(&data)?;
     }
     report.time = start.elapsed();
-    report.sound = match &sound {
-        Ok(sound) => format!("aan, {} keer onderbroken", sound.gaps()),
-        Err(e) => e.clone(),
-    };
+    report.sound = sound.report();
     Ok(())
 }
 
 /// Bewaart wat er bij de laatste keer spelen gebeurde, om problemen te kunnen oplossen.
-fn write_report(name: &str, machine: &Machine, prepared: (u64, Duration), time: Duration, result: &Result<(), String>) -> io::Result<()> {
+fn write_report(name: &str, machine: &Machine, prepared: (u64, Duration), time: Duration, sound: &str, result: &Result<(), String>) -> io::Result<()> {
     let secs = time.as_secs_f64().max(0.001);
     let (shown, missed) = machine.shown();
     let mut text = format!(
-        "Holy Retro Grail {}\nProgramma: {name}\nTijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nVooraf vertaald: {} stukken code in {:.2} s\nTijdens het spelen vertaald: {}\nBeelden gemaakt: {} ({:.1}/s)\nBeelden getoond: {shown} ({:.1}/s), niet op tijd: {missed}\nUitkomst: {}\n",
+        "Holy Retro Grail {}\nProgramma: {name}\nTijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nVooraf vertaald: {} stukken code in {:.2} s\nTijdens het spelen vertaald: {}\nBeelden gemaakt: {} ({:.1}/s)\nBeelden getoond: {shown} ({:.1}/s), niet op tijd: {missed}\nGeluid: {sound}\nUitkomst: {}\n",
         env!("CARGO_PKG_VERSION"),
         machine.instructions,
         machine.instructions as f64 / secs / 1e6,

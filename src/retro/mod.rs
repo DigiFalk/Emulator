@@ -3,10 +3,8 @@
 pub mod gb;
 pub mod gba;
 mod psg;
-mod sound;
 
 pub use psg::RATE;
-pub use sound::Sound;
 use std::io::Read;
 use std::path::Path;
 

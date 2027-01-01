@@ -3,6 +3,7 @@
 pub mod cpu;
 pub mod display;
 pub mod fp;
+pub mod audio;
 mod fs;
 pub mod game;
 pub mod gpu;
