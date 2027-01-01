@@ -358,7 +358,7 @@ impl App {
         let (rows, help) = (self.rows(page), self.help(page));
         let Some(settings) = &mut self.settings else { return };
         settings.row = settings.row.min(rows.len().saturating_sub(1));
-        let look = self.look;
+        let (look, gold) = (self.look, self.decor.gold);
         let (selected, waiting) = (settings.row, settings.waiting);
         let info = self.controllers.active.lock().unwrap().clone();
         let codes = info.as_ref().map(|i| i.codes(self.config.buttons.get(&i.key)));
@@ -375,7 +375,7 @@ impl App {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(page.title()).font(title_font(26.0)).color(look.title));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Terug (B)").clicked());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = gold.button(ui, "Terug (B)").clicked());
         });
         if !help.is_empty() {
             ui.label(RichText::new(help).color(look.muted));
@@ -417,16 +417,15 @@ impl App {
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width() - 14.0, 44.0), Sense::click());
                 let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                 painter.rect_filled(rect, CornerRadius::same(8), look.card);
-                if response.hovered() && i != selected {
-                    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.5, look.line), egui::StrokeKind::Inside);
-                }
-                if i == selected {
-                    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(3.0, look.gold), egui::StrokeKind::Inside);
-                }
+                let shine = if response.hovered() { 0.12 } else { 0.0 };
+                let (width, shine) = if i == selected { (7.0, 0.1) } else { (3.0, shine) };
+                gold.frame(&painter, rect, 8.0, width, shine);
                 let mut right = rect.right_center() - vec2(14.0, 0.0);
                 if matches!(row, Row::Folder(_)) {
                     let button = egui::Rect::from_center_size(rect.right_center() - vec2(86.0, 0.0), vec2(152.0, 34.0));
-                    if ui.put(button, egui::Button::new("Weghalen (X)")).clicked() {
+                    let remove = ui.put(button, egui::Button::new("Weghalen (X)").stroke(Stroke::NONE));
+                    gold.around(ui, &remove, 8.0);
+                    if remove.clicked() {
                         removed = Some(*row);
                     }
                     right.x = button.left() - 14.0;

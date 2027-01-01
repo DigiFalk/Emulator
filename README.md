@@ -86,7 +86,7 @@ de versie. Alles blijft op je apparaat. De kern kan er nog geen commerciële gam
 
 ## Uitstraling
 
-Wit marmer met goud of zwart marmer met goud; kies bij **Instellingen > Uitstraling**. Standaard volgt het
+Wit of zwart marmer met lijsten van oud goud; kies bij **Instellingen > Uitstraling**. Standaard volgt het
 programma de lichte of donkere stand van je apparaat. Het titellettertype is Cinzel (SIL Open Font License,
 `assets/Cinzel-OFL.txt`).
 

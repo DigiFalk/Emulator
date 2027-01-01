@@ -7,7 +7,7 @@ use crate::gamepad::Action;
 use crate::launch;
 use crate::library::Game;
 use crate::systems::{System, SYSTEMS};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke};
 use std::path::PathBuf;
 
 const COVER: egui::Vec2 = egui::Vec2::new(156.0, 208.0);
@@ -167,7 +167,7 @@ impl App {
                 if let Some(title) = &line.title {
                     ui.label(RichText::new(title).font(title_font(19.0)).color(self.look.title));
                 }
-                egui::ScrollArea::horizontal()
+                let row = egui::ScrollArea::horizontal()
                     .id_salt(("rij", l))
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, true])
@@ -180,6 +180,10 @@ impl App {
                             }
                         });
                     });
+                // De rij zelf schuift alleen opzij; omhoog en omlaag doen we hier.
+                if l == chosen.0 && self.scroll_to_selection {
+                    ui.scroll_to_rect(row.inner_rect, Some(egui::Align::Center));
+                }
             }
         });
         self.scroll_to_selection = false;
@@ -266,9 +270,10 @@ impl App {
             painter.rect_filled(tag, CornerRadius::same(6), Color32::from_black_alpha(190));
             painter.galley(tag.min + vec2(6.0, 3.0), badge, Color32::WHITE);
         }
-        if chosen || response.hovered() {
-            let color = if chosen { look.gold } else { look.line };
-            painter.rect_stroke(picture, round, Stroke::new(3.0, color), StrokeKind::Inside);
+        if !chosen && !response.hovered() {
+            self.decor.gold.frame(&painter, picture, 10.0, 4.0, 0.0);
+        } else {
+            self.decor.gold.frame(&painter, picture, 10.0, 7.0, 0.1);
         }
         let below = Rect::from_min_max(pos2(rect.left(), picture.bottom()), rect.max);
         let name = painter.with_clip_rect(below.intersect(ui.clip_rect()));
@@ -292,7 +297,8 @@ impl App {
                         let on = filter == self.browse.filter;
                         let name = filter.map_or("Alles", |s| SYSTEMS[s].name);
                         let text = RichText::new(name).color(if on { look.on_gold } else { look.text });
-                        let button = ui.add(egui::Button::new(text).fill(if on { look.gold } else { look.card }).corner_radius(18));
+                        let button = ui.add(egui::Button::new(text).fill(if on { look.gold } else { look.card }).stroke(Stroke::NONE).corner_radius(18));
+                        self.decor.gold.around(ui, &button, 18.0);
                         if on && self.scroll_to_selection {
                             button.scroll_to_me(None);
                         }
@@ -352,7 +358,7 @@ impl App {
             ui.label(self.config.games_dir().display().to_string());
             ui.label(RichText::new("Een andere schijf, netwerkmap of cloudmap voeg je toe bij Instellingen.").color(look.muted));
             ui.add_space(10.0);
-            if ui.button("Vernieuwen").clicked() {
+            if self.decor.gold.button(ui, "Vernieuwen").clicked() {
                 self.rescan(&ui.ctx().clone());
             }
         });

@@ -1,5 +1,6 @@
 //! De uitstraling: wit marmer met goud, of zwart marmer met goud.
 
+use super::gold::Gold;
 use eframe::egui::{self, pos2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect, Stroke, TextureHandle, TextureOptions};
 use std::sync::Arc;
 
@@ -32,7 +33,7 @@ pub static LIGHT: Look = Look {
     title: Color32::from_rgb(138, 98, 22),
     on_gold: Color32::from_rgb(30, 22, 8),
     line: Color32::from_rgb(217, 194, 146),
-    vein: [176.0, 174.0, 174.0],
+    vein: [214.0, 211.0, 207.0],
 };
 
 pub static DARK: Look = Look {
@@ -47,7 +48,7 @@ pub static DARK: Look = Look {
     title: Color32::from_rgb(232, 196, 116),
     on_gold: Color32::from_rgb(26, 19, 6),
     line: Color32::from_rgb(92, 74, 40),
-    vein: [78.0, 75.0, 76.0],
+    vein: [44.0, 42.0, 42.0],
 };
 
 impl Look {
@@ -79,7 +80,7 @@ impl Look {
         if self.dark { 0.7 } else { 0.9 }
     }
 
-    /// Het marmer, zelf berekend: zachte aders met hier en daar een draad goud.
+    /// Het marmer, zelf berekend: rustige aders met heel licht een draad goud.
     pub fn marble(&self, width: usize, height: usize) -> ColorImage {
         let rgb = |c: Color32| [c.r(), c.g(), c.b()].map(f32::from);
         let (base, gold) = (rgb(self.bg), rgb(self.gold));
@@ -95,7 +96,7 @@ impl Look {
                     1.0 - (layers(u * scale + bend * 2.2, v * scale + bend * 1.4, 5, seed) * 2.0 - 1.0).abs()
                 };
                 let soft = ridge(1.5, 3).powi(9) * 0.5 + ridge(3.1, 4).powi(22) * 0.35 * cloud + (cloud - 0.5).max(0.0) * 0.5;
-                let thread = ridge(1.1, 5).powi(70) * ((cloud - 0.42) * 5.0).clamp(0.0, 1.0) * 0.8;
+                let thread = ridge(1.1, 5).powi(70) * ((cloud - 0.42) * 5.0).clamp(0.0, 1.0) * 0.14;
                 let color: [u8; 3] = std::array::from_fn(|i| {
                     let stone = egui::lerp(base[i]..=self.vein[i], soft.min(1.0));
                     egui::lerp(stone..=gold[i], thread) as u8
@@ -115,7 +116,7 @@ fn hash(x: i32, y: i32, seed: u32) -> f32 {
 }
 
 /// Vloeiende ruis van 0 tot 1, in lagen van grof naar fijn.
-fn layers(mut x: f32, mut y: f32, count: u32, seed: u32) -> f32 {
+pub fn layers(mut x: f32, mut y: f32, count: u32, seed: u32) -> f32 {
     let (mut sum, mut total, mut weight) = (0.0, 0.0, 1.0);
     for i in 0..count {
         let (x0, y0) = (x.floor(), y.floor());
@@ -139,6 +140,8 @@ pub fn title_font(size: f32) -> FontId {
 pub struct Decor {
     marble: Option<(&'static str, TextureHandle)>,
     pub grail: TextureHandle,
+    pub gold: Gold,
+    _grain: TextureHandle,
 }
 
 impl Decor {
@@ -156,7 +159,8 @@ impl Decor {
         let size = [image.width() as usize, image.height() as usize];
         let smooth = TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR };
         let grail = ctx.load_texture("graal", ColorImage::from_rgba_unmultiplied(size, &image), smooth);
-        Self { marble: None, grail }
+        let (gold, _grain) = Gold::new(ctx);
+        Self { marble: None, grail, gold, _grain }
     }
 
     /// Vult het venster met marmer.
