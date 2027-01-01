@@ -201,7 +201,7 @@ impl Service {
             Self::FileSystem(root) => Some(fs::file_system(root, os, mem, req)),
             Self::File(file, mode) => Some(fs::file(file, *mode, os, mem, req)),
             Self::Directory(entries) => Some(fs::directory(entries, mem, req)),
-            Self::Storage(data) => Some(fs::storage(&**data, mem, req)),
+            Self::Storage(data) => Some(fs::storage(data, &mut os.reader, mem, req)),
             Self::System(part) => system::call(part, os, mem, req),
             Self::Audio(part) => part.call(os, mem, req),
             Self::Fonts => fonts::call(os, mem, req),
@@ -272,11 +272,15 @@ fn applet(kind: Applet, os: &mut Os, req: &Request) -> Option<Answer> {
             Some(message) => Ok(Reply::u32(message)),
             None => Err(NO_MESSAGE),
         },
-        (Common, 5) => Ok(Reply::data(&[0])), // draagbare stand
-        (Common, 6) => Ok(Reply::u32(0)),
+        // In de hand of aan de tv, en de snelheid die daarbij hoort.
+        (Common, 5) => Ok(Reply::data(&[u8::from(os.docked)])),
+        (Common, 6) => Ok(Reply::u32(u32::from(os.docked))),
         (Common, 8 | 50 | 55) => Ok(Reply::data(&[0])),
         (Common, 9) => Ok(Reply::data(&[1])), // in beeld
-        (Common, 60) => Ok(Reply::data(&[WIDTH.to_le_bytes(), HEIGHT.to_le_bytes()].concat())),
+        (Common, 60) => {
+            let size = if os.docked { [1920, 1080] } else { [WIDTH, HEIGHT] };
+            Ok(Reply::data(&size.map(u32::to_le_bytes).concat()))
+        }
         (Common, 61) => Ok(Reply::handle(os.event(&Event::new(false)))),
         (Common, 10 | 12 | 51 | 53 | 54 | 66) => ok(),
 
@@ -493,7 +497,7 @@ fn nv(os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
             let path = path.trim_end_matches('\0');
             let fd = os.gpu.open(path);
             if fd.is_none() {
-                os.missing(format!("videodriver {path} (3D-beeld)"));
+                os.missing(format!("videodriver {path}"));
             }
             let out = [fd.unwrap_or(u32::MAX), if fd.is_some() { gpu::OK } else { gpu::NOT_IMPLEMENTED }];
             Ok(Reply::data(&out.map(u32::to_le_bytes).concat()))
@@ -505,6 +509,10 @@ fn nv(os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
             data.resize(data.len().max(req.output(0).1.min(0x4000) as usize), 0);
             let extra = if req.id == 11 { req.read_input(mem, 1) } else { Ok(Vec::new()) };
             let Ok(extra) = extra else { return Some(Err(BAD_MEMORY)) };
+            os.postponed = os.gpu.postpone(fd, request, &data);
+            if os.postponed.is_some() {
+                return Some(Ok(Reply::default()));
+            }
             let status = os.gpu.ioctl(mem, &mut os.display.maps, fd, request, &mut data, &extra);
             os.calls.add(format!("videodriver {}, opdracht {:#06x}", os.gpu.device(fd), request & 0xFFFF), status);
             if req.output(0).1 != 0 && req.write_output(mem, 0, &data).is_err() {

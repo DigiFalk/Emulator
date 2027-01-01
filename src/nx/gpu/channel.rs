@@ -5,7 +5,8 @@ use super::draw::Renderer;
 use super::texture::Tiles;
 use super::Space;
 use crate::nx::mem::{Fault, Memory};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Instant;
 
 pub const REGS: usize = 0x1000;
 /// Vanaf hier roept een schrijfactie een macro aan.
@@ -145,7 +146,19 @@ pub struct Channel {
     own: Regs,
     /// Opdracht die over het eind van een stuk heen loopt: (deel, register, resterend, ophogen).
     pending: (usize, u32, u32, Step),
+    job: Option<Job>,
 }
+
+/// Opdrachtlijsten waar de chip nog mee bezig is.
+struct Job {
+    entries: VecDeque<u64>,
+    /// De lijst van nu, en tot waar die uitgevoerd is.
+    words: Vec<u32>,
+    at: usize,
+}
+
+/// Om de zoveel opdrachten kijken we op de klok.
+const LOOK: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Step {
@@ -167,32 +180,52 @@ impl Channel {
             data: Vec::new(),
             own: Regs::default(),
             pending: (0, 0, 0, Step::Always),
+            job: None,
         }
     }
 
-    /// Voert een rij opdrachtlijsten uit.
-    pub fn submit(&mut self, chip: &mut Chip, entries: &[u64]) {
-        chip.renderer.new_batch();
-        let mut words = Vec::new();
-        for entry in entries {
+    /// Zet een rij opdrachtlijsten klaar; `step` voert ze uit. De vorige rij moet af zijn.
+    pub fn submit(&mut self, entries: VecDeque<u64>) {
+        debug_assert!(self.job.is_none());
+        self.job = Some(Job { entries, words: Vec::new(), at: 0 });
+    }
+
+    /// Werkt tot ongeveer `until` aan de klaargezette opdrachten. `true` als alles af is.
+    pub fn step(&mut self, chip: &mut Chip, until: Option<Instant>) -> bool {
+        let Some(mut job) = self.job.take() else { return true };
+        loop {
+            if job.at < job.words.len() {
+                job.at = self.list(chip, &job.words, job.at, until);
+                if job.at < job.words.len() {
+                    self.job = Some(job);
+                    return false;
+                }
+            }
+            let Some(entry) = job.entries.pop_front() else { break };
             let (va, count) = (entry & 0xFF_FFFF_FFFC, (entry >> 42 & 0x1F_FFFF) as usize);
             let mut raw = vec![0; count * 4];
             if chip.read(va, &mut raw).is_err() {
                 chip.missing("videochip: opdrachtlijst buiten het geheugen");
                 continue;
             }
-            words.clear();
-            words.extend(raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
-            chip.renderer.work.words += words.len() as u64;
-            self.list(chip, &words);
+            job.at = 0;
+            job.words.clear();
+            job.words.extend(raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
+            chip.renderer.work.words += job.words.len() as u64;
         }
         self.threed.finish_macro(chip);
         self.threed.flush(chip);
+        true
     }
 
-    fn list(&mut self, chip: &mut Chip, words: &[u32]) {
-        let mut at = 0;
+    /// Voert opdrachten uit vanaf `at` en geeft terug tot waar hij gekomen is.
+    fn list(&mut self, chip: &mut Chip, words: &[u32], mut at: usize, until: Option<Instant>) -> usize {
+        let mut turns = 0u32;
         while at < words.len() {
+            turns += 1;
+            if turns.is_multiple_of(LOOK) && until.is_some_and(|t| Instant::now() >= t) {
+                return at;
+            }
             let (sub, method, left, step) = &mut self.pending;
             if *left == 0 {
                 let head = words[at];
@@ -212,7 +245,7 @@ impl Channel {
                     }
                     _ => {
                         chip.missing(format!("videochip: opdracht {head:#010x}"));
-                        return;
+                        return words.len();
                     }
                 };
                 continue;
@@ -232,6 +265,7 @@ impl Channel {
             self.write(chip, to, register, &words[at..at + run]);
             at += run;
         }
+        at
     }
 
     fn write(&mut self, chip: &mut Chip, sub: usize, method: u32, values: &[u32]) {
@@ -345,11 +379,22 @@ impl Channel {
 }
 
 fn write_tiles(chip: &mut Chip, va: u64, tiles: &Tiles, at: (usize, usize, usize), line: usize, data: &[u8]) -> Result<(), Fault> {
-    let (from, to) = tiles.span(at, line, data.len() / line.max(1));
+    let lines = data.len() / line.max(1);
+    let (from, to) = tiles.span(at, line, lines);
     let mut raw = vec![0; to - from];
-    chip.read(va + from as u64, &mut raw)?;
+    // Komt er een heel nieuw plaatje, dan doet wat er getekend was er niet meer toe.
+    let place = chip.space.find(va).filter(|f| tiles.filled(at, line, lines) && f.1 >= raw.len() as u64);
+    if place.is_some() {
+        chip.space.read(chip.mem, va, &mut raw)?;
+    } else {
+        chip.read(va + from as u64, &mut raw)?;
+    }
     tiles.put(&mut raw, from, at, line, data);
-    chip.space.write(chip.mem, va + from as u64, &raw)
+    chip.space.write(chip.mem, va + from as u64, &raw)?;
+    if let Some((cpu, _)) = place {
+        chip.renderer.overwritten(chip.mem, cpu, raw.len() as u64);
+    }
+    Ok(())
 }
 
 fn read_tiles(chip: &mut Chip, va: u64, tiles: &Tiles, at: (usize, usize, usize), line: usize, data: &mut [u8]) -> Result<(), Fault> {
@@ -388,6 +433,8 @@ fn copy(chip: &mut Chip, regs: &Regs) -> Result<(), Fault> {
     let how = regs[0xC0];
     let (from, to) = (regs.addr(0x100), regs.addr(0x102));
     if how & 3 != 0 {
+        let places = [from, to].map(|va| chip.space.find(va).map_or(0, |f| f.0));
+        chip.renderer.note(|| format!("kopie {how:#x} van {:#x} naar {:#x}: {}x{} omzetting {:#x}, bron {:x?} doel {:x?}", places[0], places[1], regs[0x106], regs[0x107], regs[0x1C2], &regs.0[0x1CA..0x1D0], &regs.0[0x1C3..0x1C9]));
         let lines = if how >> 9 & 1 != 0 { regs[0x107] as usize } else { 1 };
         let remap = (how >> 10 & 1 != 0).then(|| regs[0x1C2]);
         let size = remap.map_or(1, |r| (r >> 16 & 3) as usize + 1);

@@ -38,6 +38,10 @@ const TOUCH: usize = 0x400;
 /// Ingang 8 van de controllers: de aangeklikte Joy-Cons.
 const HANDHELD: usize = 0x9A00 + 8 * 0x5000;
 const HANDHELD_STYLE: u32 = 2;
+/// Ingang 0: een losse controller, zoals bij een Switch aan de tv.
+const FIRST: usize = 0x9A00;
+const FULL_STYLE: u32 = 1;
+const FULL_STATES: usize = FIRST + 0x28;
 const HANDHELD_STATES: usize = HANDHELD + 0x28 + 0x350;
 const RING: u64 = 17;
 const STICK_MAX: f32 = 32767.0;
@@ -56,14 +60,21 @@ fn push(mem: &mut Memory, frames: &[Frame], at: usize, count: u64, state: &[u8])
     mem.write_frames(frames, at, &header);
 }
 
-pub fn setup(mem: &mut Memory, frames: &[Frame]) {
+pub fn setup(mem: &mut Memory, frames: &[Frame], docked: bool) {
+    if docked {
+        mem.write_frames(frames, HANDHELD, &0u32.to_le_bytes());
+        mem.write_frames(frames, FIRST, &FULL_STYLE.to_le_bytes());
+        mem.write_frames(frames, FIRST + 16776, &1u32.to_le_bytes());
+        mem.write_frames(frames, FIRST + 16796, &[4u32; 3].map(u32::to_le_bytes).concat());
+        return;
+    }
     mem.write_frames(frames, HANDHELD, &HANDHELD_STYLE.to_le_bytes());
     // Linker- en rechterhelft vast aan het scherm, batterij vol.
     mem.write_frames(frames, HANDHELD + 16776, &0xCu32.to_le_bytes());
     mem.write_frames(frames, HANDHELD + 16796, &[4u32; 3].map(u32::to_le_bytes).concat());
 }
 
-pub fn update(mem: &mut Memory, frames: &[Frame], count: u64, pad: &Pad) {
+pub fn update(mem: &mut Memory, frames: &[Frame], count: u64, pad: &Pad, docked: bool) {
     let mut buttons = pad.buttons;
     for (axis, first) in [(pad.left, 16), (pad.right, 20)] {
         // De stick telt ook als vier knoppen: links, omhoog, rechts, omlaag.
@@ -74,10 +85,10 @@ pub fn update(mem: &mut Memory, frames: &[Frame], count: u64, pad: &Pad) {
     for v in stick(pad.left).into_iter().chain(stick(pad.right)) {
         state.extend(v.to_le_bytes());
     }
-    // Aangesloten en via de rails verbonden, beide helften.
-    state.extend(0x3Fu32.to_le_bytes());
+    // Aangesloten met een draad; in de hand geldt dat ook voor beide helften.
+    state.extend(if docked { 3u32 } else { 0x3F }.to_le_bytes());
     state.extend(0u32.to_le_bytes());
-    push(mem, frames, HANDHELD_STATES, count, &state);
+    push(mem, frames, if docked { FULL_STATES } else { HANDHELD_STATES }, count, &state);
 
     let mut touch = vec![0; 16 + 16 * 40];
     touch[..8].copy_from_slice(&count.to_le_bytes());

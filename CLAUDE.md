@@ -29,22 +29,27 @@ cargo test
 
 ## Stand bij Super Mario Odyssey (eigen back-up van de gebruiker)
 
-Getest op Windows met een Radeon RX 5500 XT en een DualSense. Intro en menu zijn goed, ook het geluid.
-In het filmpje aan het begin van het verhaal:
+Getest op Windows met een Radeon RX 5500 XT en een DualSense: intro, menu, het filmpje aan het begin en de
+eerste minuut van het spel zelf. Dat is alles; verder in het spel is niets getest, en niets op een handheld of Linux.
 
-1. **Geluid hapert erg.** Alles draait op één thread: processor, videochip, mengtafel. Is de videochip
-   lang bezig, dan krijgt het geluid geen beurt. Laatst gemeten, twee versies terug: 12 beelden per seconde,
-   videochip 84% van de tijd, waarvan 25% wachten op de videokaart.
-2. **Beeld is vaak rood**, soms goed. Daarna verbeterd en nog niet met het spel getest: beelden die
-   elkaars geheugen hergebruiken raakten inhoud kwijt (`images.rs`, test `overlap.nro`). Of dit de oorzaak
-   van het rood is, is niet bewezen.
+Wat het haperen veroorzaakte, en wat eraan gedaan is:
 
-Volgende stappen, in deze volgorde:
+- De videochip werkt in stukjes van 1 ms; geluid en andere threads komen ertussen. Wie geheugen wil weghalen
+  terwijl hij bezig is wacht alleen zelf (`Gpu::postpone`).
+- Spelbestanden worden op aparte threads gelezen en ontsleuteld (`fs::Reader`). Alleen de vrager wacht.
+- Nieuwe tekenprogramma's worden naast het spel gemaakt (`pipelines.rs`). Een los voorwerp verschijnt dan iets later.
+- Beelden gaan niet meer onnodig heen en weer tussen videokaart en geheugen (`Images::overwritten`).
+- Tonen wacht niet meer op de videokaart (`Display::arrived`).
 
-1. Nieuw verslag tijdens het filmpje bekijken: `Ontbreekt nog`, `beelden omgezet`, tijd van de videochip.
-2. De videochip in stukjes van ongeveer 1 ms laten werken (`Channel::submit` hervatbaar maken), met geluid
-   en andere threads ertussen. De thread die de opdrachten gaf wacht tot ze klaar zijn, zodat de volgorde
-   gelijk blijft. Ook het wachten op de uitkomst van rekenprogramma's (`Painter::compute`) hoort zo te gaan.
-3. Is het rood er nog: de tussenbeelden van één beeld als plaatjes wegschrijven en kijken waar het rood begint.
-4. Ontbrekend: geluidseffect dat het spel zelf uitrekent (aux), galm, Opus, geometrieshaders.
-5. Tekenprogramma's al in het laadscherm maken. Ze worden al bewaard op schijf, maar pas gemaakt als het spel ze gebruikt.
+Zelf het spel laten spelen, zonder venster en geluid, met eigen tijdelijke voortgang:
+`HRG_SPEL=Odyssey HRG_BEELDEN=<map> HRG_SEC=90 cargo test --release --test nx play -- --ignored --nocapture`.
+Opdrachten staan in `<map>/knoppen` (`A 200`, `PLUS 150`, `links x y ms`, `wacht ms`, `foto naam`, `stop`).
+`HRG_KOUD=16` doet alsof elk tekenprogramma nieuw is en 16 ms kost. Die map hoort buiten de repository.
+In het verslag staat onder `Verloop` per 3 seconden de snelheid, de traagste stap en vervallen geluid.
+
+Volgende stappen:
+
+1. Filmpjes die als videobestand in het spel zitten (uitlegvakje rechtsonder is zwart): `video.rs`.
+2. Ontbrekend geluid: effect dat het spel zelf uitrekent (aux), echo, galm, Opus.
+3. Verder in het spel testen; geometrieshaders ontbreken nog.
+4. Op de Legion Go meten.

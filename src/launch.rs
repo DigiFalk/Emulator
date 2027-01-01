@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// De gekozen engine van de gebruiker voor deze game, anders de eerste beschikbare.
@@ -165,6 +165,11 @@ impl SwitchFiles {
     pub fn new(config: &Config) -> Self {
         Self { store: config.switch_store(), sd: config.switch_sd_dir(), saves: config.saves_dir().join("switch"), volume: config.volume }
     }
+
+    /// Voor een proef: stil, en met een eigen plek zodat de voortgang van de gebruiker onaangeroerd blijft.
+    pub fn apart(self, dir: &Path) -> Self {
+        Self { sd: dir.join("sd"), saves: dir.join("saves"), volume: 0, ..self }
+    }
 }
 
 /// `fps` is het hoogste aantal beelden; bij `network` letten we op haperingen.
@@ -185,6 +190,11 @@ pub fn start_own(path: &Path, files: SwitchFiles, network: bool, fps: u32, wake:
         let stop = link.stop.clone();
         let mut machine = load_switch(&path, &files, seen.map(|w| (w, stop.clone())))?;
         machine.limit_fps(fps);
+        machine.hasty();
+        // In de hand tekenen spellen grover, maar met minder werk voor de videokaart.
+        if std::env::var("HRG_GEDOKT").map_or(true, |v| v != "0") {
+            machine.dock();
+        }
         // Alles wat vooraf kan gebeurt hier, zodat het spel er straks niet op hoeft te wachten.
         let start = Instant::now();
         machine.prepare(|part| {
@@ -199,7 +209,7 @@ pub fn start_own(path: &Path, files: SwitchFiles, network: bool, fps: u32, wake:
             start.elapsed().as_secs_f64(),
         );
         done.store(RUNNING, Ordering::Relaxed);
-        let mut host = Loud { link: &mut link, volume: files.volume, speaker: None, heading, report: written };
+        let mut host = Loud { link: &mut link, volume: files.volume, speaker: None, heading, report: written, log: Log::new() };
         let result = machine.run(&stop, &mut host).map_err(|e| e.to_string());
         host.save_report(&machine.report(), result.as_ref().map_or_else(String::as_str, |_| "goed afgesloten"));
         result
@@ -391,13 +401,36 @@ struct Loud<'a, F> {
     /// Regels die boven elk verslag staan.
     heading: String,
     report: Arc<Mutex<String>>,
+    log: Log,
+}
+
+/// Schrijft het verslag naast het spel: een bestand wegschrijven kost meer tijd dan een half beeld.
+struct Log(Option<(mpsc::Sender<String>, JoinHandle<()>)>);
+
+impl Log {
+    fn new() -> Self {
+        let (to, texts) = mpsc::channel::<String>();
+        Self(Some((to, thread::spawn(move || texts.iter().for_each(|text| drop(write_report(&text)))))))
+    }
+}
+
+impl Drop for Log {
+    /// Het laatste verslag moet er staan als het spel stopt.
+    fn drop(&mut self) {
+        if let Some((to, writer)) = self.0.take() {
+            drop(to);
+            let _ = writer.join();
+        }
+    }
 }
 
 impl<F: Fn()> Loud<'_, F> {
     fn save_report(&mut self, text: &str, result: &str) {
         let sound = self.speaker.as_ref().map_or("niet gebruikt".into(), Speaker::report);
         let text = format!("{}Uitkomst: {result}\nGeluid: {sound}\n{text}", self.heading);
-        let _ = write_report(&text);
+        if let Some((to, _)) = &self.log.0 {
+            let _ = to.send(text.clone());
+        }
         *self.report.lock().unwrap() = text;
     }
 }

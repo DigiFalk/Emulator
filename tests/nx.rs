@@ -181,6 +181,10 @@ fn graphics_chip_reads_storage_buffers_and_astc() {
 /// Draait een programma dat zelf nakijkt of de videochip het goed deed, en geeft wat het meldt.
 /// `None` als deze computer geen geschikte videokaart heeft.
 fn checks_itself(nro: &[u8]) -> Option<String> {
+    checks_itself_in(nro, std::time::Duration::from_millis(1))
+}
+
+fn checks_itself_in(nro: &[u8], slice: std::time::Duration) -> Option<String> {
     struct Listen<'a>(&'a AtomicBool, String);
     impl Host for Listen<'_> {
         fn text(&mut self, bytes: &[u8]) {
@@ -190,6 +194,7 @@ fn checks_itself(nro: &[u8]) -> Option<String> {
     }
     let sd = tempfile::tempdir().unwrap();
     let mut machine = Machine::load_nro(nro, sd.path().into()).unwrap();
+    machine.slice_chip(slice);
     let stop = AtomicBool::new(false);
     let mut listen = Listen(&stop, String::new());
     machine.run(&stop, &mut listen).unwrap();
@@ -365,6 +370,19 @@ fn online_services_start_but_reach_nothing() {
     assert_eq!(text, want, "{result:?} {gaps:?}");
     assert!(result.is_ok() && gaps.is_empty(), "{result:?} {gaps:?}");
 }
+
+/// Ook als de videochip na elk handjevol opdrachten wordt onderbroken blijft de uitkomst gelijk.
+#[test]
+fn graphics_chip_may_be_interrupted() {
+    for slice in [std::time::Duration::ZERO, std::time::Duration::from_secs(60)] {
+        for (nro, want) in [(&include_bytes!("nx/data/reken.nro")[..], "fout 0 0 0 0, totaal 4096\n"), (include_bytes!("nx/data/overlap.nro"), "fout 0 0 0\n")] {
+            if let Some(said) = checks_itself_in(nro, slice) {
+                assert_eq!(said, want, "{slice:?}");
+            }
+        }
+    }
+}
+
 /// Meten: `HRG_NRO=pad HRG_SEC=10 cargo test --release measure -- --ignored --nocapture`.
 #[test]
 #[ignore]
@@ -376,6 +394,9 @@ fn measure() {
         fn text(&mut self, bytes: &[u8]) {
             print!("{}", String::from_utf8_lossy(bytes));
         }
+        fn report(&mut self, text: String, _: bool) {
+            text.lines().filter(|l| l.starts_with("Beurten") || l.starts_with("Laatste ")).for_each(|l| println!("{l}"));
+        }
         fn frame(&mut self, frame: Frame) {
             self.0 += 1;
             self.1 = Some(frame);
@@ -383,6 +404,10 @@ fn measure() {
     }
     let sd = tempfile::tempdir().unwrap();
     let mut machine = Machine::load_nro(&std::fs::read(path).unwrap(), sd.path().into()).unwrap();
+    // HRG_STUK=60000 laat de videochip net als vroeger alles achter elkaar doen.
+    if let Some(ms) = std::env::var("HRG_STUK").ok().and_then(|s| s.parse().ok()) {
+        machine.slice_chip(std::time::Duration::from_millis(ms));
+    }
     let (stop, mut count) = (AtomicBool::new(false), Count(0, None));
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -396,4 +421,98 @@ fn measure() {
     if let (Some(f), Ok(out)) = (count.1, std::env::var("HRG_OUT")) {
         image::save_buffer(out, &f.pixels, f.width as u32, f.height as u32, image::ColorType::Rgba8).unwrap();
     }
+}
+
+/// Speelt een eigen spel zonder venster en zonder geluid, met opdrachten uit een bestand:
+/// `HRG_SPEL=deel-van-de-naam HRG_BEELDEN=map cargo test --release --test nx play -- --ignored --nocapture`.
+///
+/// In `map/knoppen` staat per regel `A 200` (zolang ingedrukt, in ms), `links 0 1 500` (stick),
+/// `wacht 1000`, `foto naam` of `stop`. Het bestand verdwijnt als het gelezen is, en dan mag er een nieuw komen.
+/// Voortgang komt in een tijdelijke map; die van de gebruiker blijft onaangeroerd.
+#[test]
+#[ignore]
+fn play() {
+    use emulator::{config::Config, launch};
+    use std::{path::PathBuf, sync::atomic::Ordering, time::{Duration, Instant}};
+    let (Ok(name), Some(dir)) = (std::env::var("HRG_SPEL"), std::env::var_os("HRG_BEELDEN").map(PathBuf::from)) else { return };
+    let config = Config::load(&Config::default_path()).unwrap();
+    let mut folders: Vec<_> = config.game_folders().into_iter().map(|f| (f.path, 0)).collect();
+    let mut game = None;
+    while let (None, Some((folder, depth))) = (&game, folders.pop()) {
+        for path in std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()) {
+            if path.is_dir() && depth < 3 {
+                folders.push((path, depth + 1));
+            } else if path.extension().is_some_and(|e| e == "nsp" || e == "xci") && path.file_name().is_some_and(|n| n.to_string_lossy().contains(&name)) {
+                game = Some(path);
+            }
+        }
+    }
+    let game = game.expect("spel niet gevonden");
+    let own = tempfile::tempdir().unwrap();
+    let session = launch::start_own(&game, launch::SwitchFiles::new(&config).apart(own.path()), false, 60, || {});
+    let limit = Duration::from_secs(std::env::var("HRG_SEC").ok().and_then(|s| s.parse().ok()).unwrap_or(600));
+    while session.progress.load(Ordering::Relaxed) != launch::RUNNING && !session.result.is_finished() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (began, mut last) = (Instant::now(), None);
+    let rest = |until: Instant, last: &mut Option<Frame>| {
+        while Instant::now() < until {
+            if let Some(frame) = session.frames.lock().unwrap().drain(..).next_back() {
+                *last = Some(frame);
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    };
+    println!("speelt");
+    'all: while began.elapsed() < limit && !session.result.is_finished() {
+        rest(Instant::now() + Duration::from_millis(50), &mut last);
+        let Ok(list) = std::fs::read_to_string(dir.join("knoppen")) else { continue };
+        let _ = std::fs::remove_file(dir.join("knoppen"));
+        for line in list.lines() {
+            let words: Vec<_> = line.split_whitespace().collect();
+            let number = |i: usize| words.get(i).and_then(|w| w.parse::<f32>().ok()).unwrap_or(0.0);
+            let mut pad = Pad::default();
+            let time = match words.first().copied() {
+                None => continue,
+                Some("stop") => break 'all,
+                Some("foto") => {
+                    if let (Some(f), Some(to)) = (&last, words.get(1)) {
+                        image::save_buffer(dir.join(format!("{to}.png")), &f.pixels, f.width as u32, f.height as u32, image::ColorType::Rgba8).unwrap();
+                        println!("{:.1} s: foto {to}", began.elapsed().as_secs_f32());
+                    }
+                    continue;
+                }
+                Some("wacht") => number(1),
+                Some("links") => {
+                    pad.left = [number(1), number(2)];
+                    number(3)
+                }
+                Some(keys) => {
+                    for key in keys.split('+') {
+                        pad.buttons |= match key {
+                            "A" => button::A,
+                            "B" => button::B,
+                            "X" => button::X,
+                            "Y" => button::Y,
+                            "L" => button::L,
+                            "R" => button::R,
+                            "ZL" => button::ZL,
+                            "ZR" => button::ZR,
+                            "PLUS" => button::PLUS,
+                            "OMHOOG" => button::UP,
+                            "OMLAAG" => button::DOWN,
+                            _ => panic!("onbekende knop {key}"),
+                        };
+                    }
+                    number(1)
+                }
+            };
+            *session.pad.lock().unwrap() = pad;
+            rest(Instant::now() + Duration::from_millis(time as u64), &mut last);
+            *session.pad.lock().unwrap() = Pad::default();
+            rest(Instant::now() + Duration::from_millis(80), &mut last);
+        }
+    }
+    session.stop.store(true, Ordering::Relaxed);
+    println!("klaar na {:.1} s: {:?}", began.elapsed().as_secs_f32(), session.result.join());
 }

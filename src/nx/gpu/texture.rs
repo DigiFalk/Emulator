@@ -43,6 +43,11 @@ impl Tiles {
         (self.row(at.1, at.2), self.row(at.1 + lines.max(1) - 1, at.2) + self.across * self.block())
     }
 
+    /// Of zo'n vlak alles vult, op de loze ruimte aan de rand na.
+    pub fn filled(&self, at: (usize, usize, usize), line: usize, lines: usize) -> bool {
+        at == (0, 0, 0) && self.depth == 1 && line.div_ceil(64) >= self.across && lines.div_ceil(8 << self.high) >= self.rows
+    }
+
     /// Loopt langs een rij en geeft stukken van hooguit 16 bytes die echt naast elkaar liggen.
     fn line(&self, at: (usize, usize, usize), line: usize, mut f: impl FnMut(usize, usize, usize)) {
         let (x0, y, z) = at;

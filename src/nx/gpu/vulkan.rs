@@ -8,7 +8,9 @@ use std::ffi::CStr;
 pub type Result<T> = std::result::Result<T, vk::Result>;
 
 /// Zoveel beurten kunnen er tegelijk onderweg zijn.
-const BATCHES: usize = 3;
+/// Zoveel beurten mogen er bij de videokaart in de rij staan. Een druk beeld heeft er zo zes nodig;
+/// met te weinig staat de processor te wachten terwijl hij al aan het volgende beeld kan werken.
+const BATCHES: usize = 10;
 const CHUNK: u64 = 16 << 20;
 const BLOCK: u64 = 64 << 20;
 
@@ -327,10 +329,22 @@ impl Vulkan {
 
     fn allocate(&mut self, need: vk::MemoryRequirements, image: bool, wanted: &[vk::MemoryPropertyFlags]) -> Result<Piece> {
         let kinds = &self.memories.memory_types[..self.memories.memory_type_count as usize];
-        let (index, flags) = wanted
+        let fits: Vec<_> = wanted
             .iter()
-            .find_map(|w| kinds.iter().enumerate().find(|(i, k)| need.memory_type_bits >> i & 1 != 0 && k.property_flags.contains(*w)).map(|(i, k)| (i as u32, k.property_flags)))
-            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            .filter_map(|w| kinds.iter().enumerate().find(|(i, k)| need.memory_type_bits >> i & 1 != 0 && k.property_flags.contains(*w)).map(|(i, k)| (i as u32, k.property_flags)))
+            .collect();
+        // Het snelste geheugen is vaak klein. Is het vol, dan is het gewone ook goed.
+        let mut result = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        for (index, flags) in fits {
+            result = self.allocate_from(need, image, index, flags);
+            if !matches!(result, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)) {
+                break;
+            }
+        }
+        result
+    }
+
+    fn allocate_from(&mut self, need: vk::MemoryRequirements, image: bool, index: u32, flags: vk::MemoryPropertyFlags) -> Result<Piece> {
         let kind = (index, image);
         let blocks = self.blocks.entry(kind).or_default();
         for (n, block) in blocks.iter_mut().enumerate() {
@@ -572,6 +586,12 @@ impl Vulkan {
         // De volgende beurt moet vrij zijn voordat er iets in klaargezet wordt.
         self.start()?;
         Ok(serial)
+    }
+
+    /// Of deze beurt al klaar is.
+    pub fn passed(&self, serial: u64) -> bool {
+        // SAFETY: de teller hoort bij dit apparaat.
+        unsafe { self.device.get_semaphore_counter_value(self.timeline) }.is_ok_and(|now| now >= serial)
     }
 
     pub fn wait(&self, serial: u64) -> Result<()> {

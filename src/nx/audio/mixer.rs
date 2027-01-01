@@ -160,6 +160,11 @@ struct Voice {
     coefs: Option<(u64, [i16; 16])>,
     played: u64,
     consumed: u32,
+    /// Het laatste stuk was op terwijl er nog iets had moeten komen.
+    dry: bool,
+    late: u32,
+    /// Hardste monster van het laatste stukje.
+    peak: f32,
 }
 
 impl Voice {
@@ -218,11 +223,16 @@ impl Voice {
             };
             self.waves[n] = (new.addr != 0 && new.size != 0).then_some(new);
         }
+        if self.dry && self.waves[self.now].is_some() {
+            self.late += 1;
+            self.dry = false;
+        }
         if self.state == STOPPED {
             while self.waves[self.now].is_some() {
                 self.finish();
             }
             self.played = 0;
+            self.dry = false;
             (self.part, self.past, self.unpack) = (0.0, Default::default(), Unpack::default());
         }
     }
@@ -277,6 +287,7 @@ impl Voice {
                     (self.at, self.looped) = (0, self.looped.saturating_add(1));
                 } else {
                     self.finish();
+                    self.dry = !wave.last && self.waves[self.now].is_none();
                 }
             }
             // Een leeg stuk dat eindeloos herhaalt mag ons niet ophouden.
@@ -378,6 +389,10 @@ fn pcm(mem: &mut Memory, wave: &Wave, format: u8, from: u64, channels: usize, do
     }
 }
 
+fn peak(samples: &[[f32; CHUNK]]) -> f32 {
+    samples.iter().flatten().fold(0.0, |a, b| a.max(b.abs()))
+}
+
 /// Past de sterkte aan zonder tik: geleidelijk van oud naar nieuw.
 fn ramp(samples: &mut [f32; CHUNK], old: f32, new: f32) {
     let step = (new - old) / CHUNK as f32;
@@ -452,6 +467,10 @@ pub struct Renderer {
     targets: Vec<Option<Target>>,
     sinks: Vec<Sink>,
     chunks: u64,
+    /// Hardste monster per mengsel in het laatste stukje.
+    peaks: Vec<f32>,
+    /// Hoe vaak het vervolg van een stem te laat kwam.
+    pub late: u32,
 }
 
 impl Renderer {
@@ -469,6 +488,8 @@ impl Renderer {
             sinks: vec![Sink::default(); settings.sinks],
             settings,
             chunks: 0,
+            peaks: Vec::new(),
+            late: 0,
         }
     }
 
@@ -516,6 +537,7 @@ impl Renderer {
         for (i, voice) in self.voices.iter_mut().enumerate() {
             if each != 0 {
                 voice.update(&voices[i * each..][..each]);
+                self.late += std::mem::take(&mut voice.late);
                 if voice.used && ![PCM16, PCM32, FLOAT, ADPCM].contains(&voice.format) {
                     self.gaps.insert(format!("soort opname {}", voice.format));
                 }
@@ -629,6 +651,26 @@ impl Renderer {
         order
     }
 
+    /// Wat elke stem en elk mengsel nu doet, om haperen te onderzoeken.
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        for (i, v) in self.voices.iter().enumerate().filter(|(_, v)| v.used) {
+            let waves: Vec<_> = (0..4).map(|n| v.waves[(v.now + n) % 4].map(|w| (w.addr, w.size, w.start, w.end, w.looping, w.last, w.loops))).collect();
+            let levels: Vec<_> = (0..v.channels).map(|c| self.levels.get(v.ids[c] as usize).map_or(0.0, |l| l.iter().fold(0.0f32, |a, b| a.max(b.abs())))).collect();
+            out += &format!(
+                "  stem {i}: stand {} soort {} tempo {} x{} sterkte {} piek {:.4} mengsel {} verdeler {} niveaus {levels:?} plek {} gespeeld {} op {} stukken {waves:x?}\n",
+                v.state, v.format, v.rate, v.pitch, v.volume, v.peak, v.mix, v.splitter as i32, v.at, v.played, v.consumed
+            );
+        }
+        for (i, m) in self.mixes.iter().enumerate().filter(|(_, m)| m.used) {
+            out += &format!("  mengsel {i}: sterkte {} piek {:.4} naar {} verdeler {}\n", m.volume, self.peaks.get(i).unwrap_or(&0.0), m.to as i32, m.splitter as i32);
+        }
+        for e in self.effects.iter().filter(|e| e.enabled) {
+            out += &format!("  effect soort {} op mengsel {} volgorde {}\n", e.kind, e.mix, e.order);
+        }
+        out
+    }
+
     pub fn mix(&mut self, mem: &mut Memory, out: &mut Chunk) {
         if !self.playing {
             return;
@@ -636,9 +678,11 @@ impl Renderer {
         let mut buffers: Vec<Buffers> = self.mixes.iter().map(|m| vec![[0.0; CHUNK]; m.buffers]).collect();
         for n in 0..self.voices.len() {
             let mut voice = std::mem::take(&mut self.voices[n]);
+            voice.peak = 0.0;
             let silent = !voice.used || voice.state != STARTED || voice.channels == 0 || voice.waves[voice.now].is_none() && voice.past.iter().flatten().all(|v| *v == 0.0);
             if !silent && [PCM16, PCM32, FLOAT, ADPCM].contains(&voice.format) {
                 let samples = voice.next(mem);
+                voice.peak = peak(&samples);
                 for (c, samples) in samples.iter().enumerate() {
                     if voice.splitter != NO_SPLITTER {
                         for target in self.targets(voice.splitter, c, voice.channels) {
@@ -656,11 +700,13 @@ impl Renderer {
             }
             self.voices[n] = voice;
         }
+        self.peaks = vec![0.0; self.mixes.len()];
         for n in self.order() {
             let mut own = std::mem::take(&mut buffers[n]);
             let mut effects: Vec<_> = self.effects.iter_mut().filter(|e| e.enabled && e.mix == n as u32).collect();
             effects.sort_by_key(|e| e.order);
             effects.into_iter().for_each(|e| e.run(&mut own));
+            self.peaks[n] = peak(&own);
             let mix = &self.mixes[n];
             if n == 0 {
                 own.iter_mut().flatten().for_each(|s| *s *= mix.volume);

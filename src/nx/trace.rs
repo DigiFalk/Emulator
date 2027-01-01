@@ -2,8 +2,8 @@
 //! Er komen geen bestanden van het spel of van de gebruiker in: alleen namen, nummers, adressen en
 //! de logregels die het spel zelf schrijft.
 
-use super::kernel::{Machine, Object, State, Wait};
-use std::collections::HashMap;
+use super::kernel::{Machine, Object, Pulse, State, Wait};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 
 /// Zoveel verschillende aanroepen tonen we, de laatste onderaan.
@@ -11,6 +11,8 @@ const SHOWN: usize = 100;
 /// Zoveel tekst van het spel zelf bewaren we, de laatste.
 const SAID: usize = 4000;
 const DEPTH: usize = 10;
+/// Zoveel regels van het verloop bewaren we: een kwartier.
+const HISTORY: usize = 300;
 
 #[derive(Default)]
 pub struct Calls {
@@ -18,6 +20,9 @@ pub struct Calls {
     seen: HashMap<(String, u32), (u64, u64)>,
     turn: u64,
     said: String,
+    /// Het verloop: een regel per verslag.
+    history: VecDeque<String>,
+    compiled: u64,
 }
 
 impl Calls {
@@ -95,13 +100,32 @@ impl Machine {
                 let _ = writeln!(out, "  {line}");
             });
         }
+        let late = self.os.audio.late();
+        let Pulse { longest, mixed, rushed, dropped, slowest: (slow, what, number), .. } = self.pulse;
+        self.pulse.slowest = Default::default();
+        let (asked, service) = std::mem::take(&mut self.os.slowest);
+        (self.pulse.longest, self.pulse.mixed, self.pulse.rushed, self.pulse.dropped) = Default::default();
+        let _ = writeln!(out, "Beurten voor het geluid: langste wachttijd {:.1} ms, {rushed} van {mixed} stukjes in een ruk ingehaald, {dropped} keer geluid vervallen, {late} keer kwam het vervolg van een stem te laat", longest.as_secs_f64() * 1000.0);
+        let from = out.len();
         self.os.gpu.report(&mut self.mem, self.os.display.black, &mut out);
+        // Dezelfde cijfers van eerder, om te zien wanneer het haperde.
+        let compiled = self.compiled();
+        let calls = &mut self.os.calls;
+        if let Some(line) = out[from..].lines().find(|l| l.starts_with("Laatste ")) {
+            let fresh = compiled - std::mem::replace(&mut calls.compiled, compiled);
+            calls.history.push_back(format!("{secs:>7.1} s: {}, {fresh} nieuwe stukken spelcode, {dropped} keer geluid vervallen, traagste stap {} ms ({what} {number:#x}), traagste dienst {} ms ({service})", line.split_once(": ").map_or(line, |l| l.1), slow.as_millis(), asked.as_millis()));
+            if calls.history.len() > HISTORY {
+                calls.history.pop_front();
+            }
+        }
         let _ = writeln!(out, "Threads:");
         for slot in 0..self.threads.len() {
             let Some(thread) = &self.threads[slot] else { continue };
             let doing = match &thread.state {
                 _ if thread.paused => "stilgezet".into(),
                 State::Created => "nog niet gestart".into(),
+                State::Ready if thread.reading.is_some() => "leest een bestand".into(),
+                State::Ready if thread.chip.is_some() => "wacht op de videochip".into(),
                 State::Ready => "bezig".into(),
                 State::Waiting { on, until } => {
                     let what = match on {
@@ -117,7 +141,16 @@ impl Machine {
             let (id, priority, core, pc, lr, frame) = (thread.this.id, thread.priority, thread.core, thread.cpu.pc, thread.cpu.x[30], thread.cpu.x[29]);
             let path = self.path(pc, lr, frame);
             let _ = writeln!(out, "  {id} (belang {priority}, kern {core}): {doing}\n      {path}");
+            if doing == "bezig" {
+                let (x, sp) = (self.threads[slot].as_ref().map_or([0; 31], |t| t.cpu.x), self.threads[slot].as_ref().map_or(0, |t| t.cpu.sp));
+                let list: Vec<_> = x.iter().enumerate().map(|(i, v)| format!("x{i}={}", self.place(*v))).collect();
+                let _ = writeln!(out, "      {} sp={sp:#x}", list.join(" "));
+            }
         }
+        out.push_str("Verloop:\n");
+        self.os.calls.history.iter().for_each(|line| {
+            let _ = writeln!(out, "  {line}");
+        });
         out.push_str("Laatste soorten aanroepen:\n");
         self.os.calls.list(&mut out);
         out

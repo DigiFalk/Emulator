@@ -12,6 +12,7 @@ use super::ipc::{self, Message, Reply};
 use super::audio::{self, Audio};
 use super::trace::Calls;
 use super::fonts::Fonts;
+use super::fs::{Reader, Reading};
 use super::game::Start;
 use super::mem::{self, Fault, Kind, Memory, PAGE, R, W, X};
 use super::nca::Source;
@@ -45,6 +46,10 @@ const WAITERS: u32 = 0x4000_0000;
 const REFRESH: Duration = Duration::from_nanos(16_666_667);
 const INPUT: Duration = Duration::from_millis(4);
 const SLICE: u64 = 20_000;
+/// Zo lang werkt de videochip achter elkaar door; daarna zijn geluid en andere threads aan de beurt.
+const CHIP_SLICE: Duration = Duration::from_millis(1);
+/// En zo lang krijgen die threads dan samen, als er iets te doen is.
+const CPU_SLICE: Duration = Duration::from_micros(500);
 
 mod code {
     pub const OK: u32 = 0;
@@ -131,6 +136,9 @@ pub struct Os {
     /// Nummer van het programma.
     pub program: u64,
     pub romfs: Option<Arc<dyn Source>>,
+    pub reader: Reader,
+    /// Deze vraag kan pas als de videochip zo ver is; daarna stelt de thread hem opnieuw.
+    pub postponed: Option<u64>,
     /// Pakketten uit de firmware, op nummer.
     pub system: HashMap<u64, Arc<dyn Source>>,
     /// Lettertype voor als de firmware er geen heeft.
@@ -140,6 +148,8 @@ pub struct Os {
     pub input_pages: Arc<Vec<mem::Frame>>,
     pub styles: u32,
     pub hold_type: u64,
+    /// Aan de tv in plaats van in de hand: spellen tekenen dan scherper.
+    pub docked: bool,
     pub exit: bool,
     /// Het spel heeft nog niet gevraagd welke gebruiker er speelt.
     pub user_waiting: bool,
@@ -148,6 +158,8 @@ pub struct Os {
     /// Wat het programma vroeg en nog niet bestaat.
     gaps: BTreeSet<String>,
     pub(super) calls: Calls,
+    /// De traagste vraag aan een dienst sinds het vorige verslag.
+    pub(super) slowest: (Duration, String),
     /// Welke dienst welk sein uitgaf.
     pub(super) origins: Vec<(Event, String)>,
     /// De dienst die nu aan het werk is.
@@ -179,8 +191,12 @@ impl Os {
             Service::Sm if req.id == 1 => format!("open dienst {}", String::from_utf8_lossy(&req.u64(0).to_le_bytes()).trim_end_matches('\0')),
             _ => format!("{} {}", service.label(), req.id),
         };
+        let began = Instant::now();
         let reply = service.call(self, mem, req);
         let caller = std::mem::take(&mut self.caller);
+        if began.elapsed() > self.slowest.0 {
+            self.slowest = (began.elapsed(), caller.clone());
+        }
         self.calls.add(caller, reply.as_ref().err().copied().unwrap_or(0));
         reply
     }
@@ -255,6 +271,12 @@ pub(super) struct Thread {
     cancelled: bool,
     /// Door het programma zelf stilgezet.
     pub(super) paused: bool,
+    /// Wacht tot de videochip deze opdracht af heeft. Andere threads op dezelfde kern kunnen door.
+    pub(super) chip: Option<u64>,
+    /// De vraag die hij nu stelt is er een die al op de videochip gewacht heeft.
+    again: bool,
+    /// Wacht op een stuk bestand, met waar het antwoord staat en of dat bij een domein hoort.
+    pub(super) reading: Option<(Reading, u64, bool)>,
 }
 
 pub struct Machine {
@@ -287,6 +309,33 @@ pub struct Machine {
     next_input: Instant,
     next_sound: Instant,
     samples: u64,
+    chip_slice: Duration,
+    /// Tot dan zijn de threads aan de beurt, daarna weer de videochip.
+    chip_rests: Instant,
+    pub(super) pulse: Pulse,
+}
+
+/// Of het geluid op tijd aan de beurt kwam sinds het vorige verslag.
+#[derive(Default)]
+pub(super) struct Pulse {
+    last: Option<Instant>,
+    /// Langste tijd waarin het geluid geen beurt kreeg.
+    pub(super) longest: Duration,
+    /// De stap die het langst aan een stuk duurde: wat het was, en een nummer erbij.
+    pub(super) slowest: (Duration, &'static str, u64),
+    /// Gemengde stukjes, hoeveel daarvan in één ruk werden ingehaald, en hoe vaak er geluid verviel.
+    pub(super) mixed: u32,
+    pub(super) rushed: u32,
+    pub(super) dropped: u32,
+}
+
+impl Pulse {
+    fn step(&mut self, since: Instant, what: &'static str, number: u64) {
+        let took = since.elapsed();
+        if took > self.slowest.0 {
+            self.slowest = (took, what, number);
+        }
+    }
 }
 
 /// Uitkomst van een systeemaanroep voor de thread die hem deed.
@@ -307,7 +356,7 @@ impl Machine {
         let now = Instant::now();
         let time_page = Arc::new(mem.new_frames(1));
         let input_pages = Arc::new(mem.new_frames(input::PAGES));
-        input::setup(&mut mem, &input_pages);
+        input::setup(&mut mem, &input_pages, false);
         // Gedeelde klok: onze "steady clock" begint bij nul, de rest is verschil met de echte tijd.
         let mut clock = 0u64.to_le_bytes().to_vec();
         clock.extend(CLOCK_SOURCE);
@@ -322,6 +371,8 @@ impl Machine {
             handles: HashMap::new(),
             next_handle: 0x7FFF,
             display: Display::default(),
+            reader: Reader::default(),
+            postponed: None,
             gpu: Gpu::default(),
             audio: Audio::default(),
             messages: Event::new(true),
@@ -338,6 +389,7 @@ impl Machine {
             input_pages,
             styles: 0x1F,
             hold_type: 0,
+            docked: false,
             exit: false,
             user_waiting: true,
             fatal: None,
@@ -346,6 +398,7 @@ impl Machine {
             calls: Calls::default(),
             origins: Vec::new(),
             caller: String::new(),
+            slowest: Default::default(),
         };
         let mut machine = Self {
             mem,
@@ -371,6 +424,9 @@ impl Machine {
             next_input: now,
             next_sound: now,
             samples: 0,
+            chip_slice: CHIP_SLICE,
+            chip_rests: now,
+            pulse: Pulse::default(),
         };
         assert!(machine.mem.map(MAIN_STACK, start.stack, Kind::Stack, R | W));
         let handle = machine.add_thread(CODE, 0, MAIN_STACK + start.stack, start.priority, start.core).expect("eerste thread");
@@ -415,7 +471,7 @@ impl Machine {
         cpu.x[0] = arg;
         let tag = self.os.add(Object::Thread(this.clone()));
         self.threads[slot] =
-            Some(Thread { cpu, this, state: State::Created, priority, core, mask: 1 << core, last_run: 0, tag, cancelled: false, paused: false });
+            Some(Thread { cpu, this, state: State::Created, priority, core, mask: 1 << core, last_run: 0, tag, cancelled: false, paused: false, chip: None, again: false, reading: None });
         Some(tag)
     }
 
@@ -468,6 +524,11 @@ impl Machine {
         self.jit = None;
     }
 
+    /// Hoe lang de videochip achter elkaar mag werken; voor tests en metingen.
+    pub fn slice_chip(&mut self, slice: Duration) {
+        self.chip_slice = slice;
+    }
+
     /// Slaat de instructie over waarop `run` is gestopt (voor tests).
     pub fn skip_instruction(&mut self) {
         self.cpu().pc += 4;
@@ -483,7 +544,15 @@ impl Machine {
         (self.began, self.next_check) = (Some(now), (now + CHECK, 0));
         while !stop.load(Ordering::Relaxed) {
             self.timers(host)?;
+            if self.os.gpu.is_busy() && Instant::now() >= self.chip_rests {
+                self.run_chip();
+                continue;
+            }
             let Some(slot) = self.pick() else {
+                if self.os.gpu.is_busy() {
+                    self.run_chip();
+                    continue;
+                }
                 if self.threads.iter().all(Option::is_none) {
                     return Ok(());
                 }
@@ -493,22 +562,32 @@ impl Machine {
             self.current = slot;
             let mut budget = SLICE;
             loop {
+                let began = Instant::now();
                 let thread = self.threads[slot].as_mut().expect("lopende thread");
                 let (done, event) = match &mut self.jit {
                     Some(jit) => jit.run(&mut thread.cpu, &mut self.mem, budget),
                     None => thread.cpu.run(&mut self.mem, budget),
                 };
                 self.instructions += done;
+                self.pulse.step(began, "spelcode, stappen", done);
                 budget = budget.saturating_sub(done);
                 let flow = match event {
                     None => Flow::Switch,
                     Some(Stop::Svc(number)) => {
                         // De aanroep zelf telt mee, zodat een lus van aanroepen ook een keer wisselt.
                         budget = budget.saturating_sub(200);
-                        self.svc(number, host)?
+                        let began = Instant::now();
+                        let flow = self.svc(number, host)?;
+                        self.pulse.step(began, "aanroep", number.into());
+                        flow
                     }
                     Some(stop) => return Err(Error::Cpu { stop, pc: self.cpu().pc }),
                 };
+                if let (Some(ticket), Some(thread)) = (self.os.gpu.ticket(), &mut self.threads[slot]) {
+                    thread.chip = Some(ticket);
+                    budget = 0;
+                }
+                budget = if self.threads[slot].as_ref().is_some_and(|t| t.reading.is_some()) { 0 } else { budget };
                 match flow {
                     Flow::Exit => return Ok(()),
                     Flow::Continue if budget > 0 => {}
@@ -523,9 +602,48 @@ impl Machine {
         Ok(())
     }
 
+    /// Zoals aan de tv: spellen tekenen scherper, en er is één losse controller. Voor het begint.
+    pub fn dock(&mut self) {
+        self.os.docked = true;
+        input::setup(&mut self.mem, &self.os.input_pages, true);
+    }
+
+    /// Liever een voorwerp dat iets later verschijnt dan een spel dat stilvalt.
+    pub fn hasty(&mut self) {
+        self.os.gpu.hasty();
+    }
+
+    /// Laat de videochip een stukje werken, naast de drie kernen.
+    fn run_chip(&mut self) {
+        let began = Instant::now();
+        self.os.gpu.step(&mut self.mem, self.chip_slice);
+        self.pulse.step(began, "videochip", 0);
+        self.chip_rests = Instant::now() + CPU_SLICE;
+    }
+
+    /// Gelezen stukken bestand in het geheugen zetten, hooguit een stukje per beurt.
+    fn read_on(&mut self) {
+        for thread in self.threads.iter_mut().flatten() {
+            let Some((reading, addr, domain)) = &mut thread.reading else { continue };
+            let Some(result) = reading.step(&mut self.mem) else { continue };
+            if let Err(e) = result {
+                // Het antwoord zei al dat het goed was; dat klopt dus niet.
+                let _ = self.mem.write(*addr, &ipc::build(Err(e), domain.then_some(&[])));
+            }
+            thread.reading = None;
+        }
+    }
+
     /// Per kern de belangrijkste thread die verder kan; bij gelijke stand wie het langst wacht.
     fn pick(&mut self) -> Option<usize> {
         self.turn += 1;
+        // Hier, en niet alleen na een beurt van de chip: een andere thread kan hem ook laten afmaken.
+        for thread in self.threads.iter_mut().flatten() {
+            if thread.chip.is_some_and(|ticket| self.os.gpu.is_done(ticket)) {
+                thread.chip = None;
+            }
+        }
+        self.read_on();
         for i in 1..=CORES {
             let core = (self.core + i) % CORES;
             let best = self
@@ -533,7 +651,7 @@ impl Machine {
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, t)| t.as_ref().map(|t| (slot, t)))
-                .filter(|(_, t)| t.core == core && !t.paused && matches!(t.state, State::Ready))
+                .filter(|(_, t)| t.core == core && !t.paused && t.chip.is_none() && t.reading.is_none() && matches!(t.state, State::Ready))
                 .min_by_key(|(_, t)| (t.priority, t.last_run))
                 .map(|(slot, _)| slot);
             if let Some(slot) = best {
@@ -546,7 +664,7 @@ impl Machine {
     }
 
     /// Niemand kan verder: wacht tot de eerstvolgende gebeurtenis.
-    fn idle(&self) {
+    fn idle(&mut self) {
         let first = self
             .threads
             .iter()
@@ -554,36 +672,52 @@ impl Machine {
             .filter_map(|t| if let State::Waiting { until, .. } = t.state { until } else { None })
             .chain([self.next_refresh, self.next_input])
             .chain(self.os.audio.active().then_some(self.next_sound))
+            // Een beeld of een stuk bestand dat bijna klaar is: kijk vlot weer.
+            .chain((self.os.display.waiting() || self.threads.iter().flatten().any(|t| t.reading.is_some())).then(|| Instant::now() + Duration::from_millis(1)))
             .min()
             .expect("altijd een schermverversing");
-        std::thread::sleep(first.saturating_duration_since(Instant::now()));
+        let began = Instant::now();
+        std::thread::sleep(first.saturating_duration_since(began));
+        self.pulse.step(began, "niets te doen", 0);
     }
 
     /// Schermverversing, invoer, en threads waarvan het wachten voorbij is.
     fn timers(&mut self, host: &mut impl Host) -> Result<(), Error> {
         let now = Instant::now();
+        if let Some(last) = self.pulse.last.replace(now) {
+            self.pulse.longest = self.pulse.longest.max(now - last);
+        }
         if now >= self.next_check.0 {
             host.report(self.report(), self.frames() == self.next_check.1);
             self.next_check = (now + CHECK, self.frames());
+            self.pulse.step(now, "verslag", 0);
         }
         if now >= self.next_input {
             self.next_input = now + INPUT;
-            input::update(&mut self.mem, &self.os.input_pages, self.samples, &host.pad());
+            input::update(&mut self.mem, &self.os.input_pages, self.samples, &host.pad(), self.os.docked);
             self.samples += 1;
         }
         if now >= self.next_sound {
             // Was de kern even druk, dan halen we het geluid in. Was er een pauze, dan niet.
             if now - self.next_sound > MAX_SOUND_LAG {
                 self.next_sound = now;
+                self.pulse.dropped += 1;
             }
+            let (mut first, began) = (true, Instant::now());
             while now >= self.next_sound {
                 self.next_sound += audio::PERIOD;
+                self.pulse.mixed += 1;
+                self.pulse.rushed += u32::from(!std::mem::take(&mut first));
                 if let Some(chunk) = self.os.audio.next(&mut self.mem) {
                     host.sound(&chunk);
                 }
             }
+            self.pulse.step(began, "geluid", 0);
         }
-        if now >= self.next_refresh {
+        let began = Instant::now();
+        let ready = if now < self.next_refresh {
+            self.os.display.arrived(&mut self.mem, &mut self.os.gpu)
+        } else {
             // Achterstand niet inhalen, wel in hetzelfde ritme blijven.
             let refresh = Duration::from_nanos((REFRESH.as_nanos() as i64 * (1_000_000 + host.drift() as i64) / 1_000_000) as u64);
             let passed = (now - self.next_refresh).as_nanos() / refresh.as_nanos() + 1;
@@ -591,18 +725,20 @@ impl Machine {
             let before = self.refreshes / self.show_every;
             self.refreshes += passed as u64;
             let due = self.refreshes / self.show_every - before;
-            match self.os.display.refresh(&mut self.mem, &mut self.os.gpu, due) {
-                Some(Ok(frame)) => {
-                    host.frame(frame);
-                    // Stond het spel op pauze, dan is dat geen achterstand.
-                    if now.elapsed() > Duration::from_millis(200) {
-                        self.next_refresh = Instant::now() + refresh;
-                    }
+            self.os.display.refresh(&mut self.mem, &mut self.os.gpu, due)
+        };
+        match ready {
+            Some(Ok(frame)) => {
+                host.frame(frame);
+                // Stond het spel op pauze, dan is dat geen achterstand.
+                if now.elapsed() > Duration::from_millis(200) {
+                    self.next_refresh = Instant::now() + REFRESH;
                 }
-                Some(Err(e)) => return Err(Error::Display(e)),
-                None => {}
             }
+            Some(Err(e)) => return Err(Error::Display(e)),
+            None => {}
         }
+        self.pulse.step(began, "beeld tonen", 0);
         for slot in 0..self.threads.len() {
             let Some(thread) = &mut self.threads[slot] else { continue };
             let State::Waiting { on, until } = &thread.state else { continue };
@@ -993,9 +1129,15 @@ impl Machine {
             }
             0x21 => {
                 let tls = self.cpu().tpidrro;
-                self.send(tls, handle(x[0]))?
+                match self.send(tls, handle(x[0]))? {
+                    Some(result) => result,
+                    None => return Ok(Ok(Flow::Switch)),
+                }
             }
-            0x22 => self.send(x[0], handle(x[2]))?,
+            0x22 => match self.send(x[0], handle(x[2]))? {
+                Some(result) => result,
+                None => return Ok(Ok(Flow::Switch)),
+            },
             0x24 => {
                 second = Some(PROCESS_ID);
                 if handle(x[1]) == CURRENT_PROCESS || self.object(handle(x[1])).is_some() { OK } else { INVALID_HANDLE }
@@ -1180,15 +1322,19 @@ impl Machine {
     }
 
     /// SendSyncRequest: het bericht staat op `addr`, het antwoord komt op dezelfde plek.
-    fn send(&mut self, addr: u64, handle: u32) -> Result<u32, Fault> {
-        let Some(Object::Session(session)) = self.object(handle) else { return Ok(code::INVALID_HANDLE) };
+    /// Geeft niets als de thread straks dezelfde vraag opnieuw moet stellen.
+    fn send(&mut self, addr: u64, handle: u32) -> Result<Option<u32>, Fault> {
+        let Some(Object::Session(session)) = self.object(handle) else { return Ok(Some(code::INVALID_HANDLE)) };
+        let waited = std::mem::take(&mut self.threads[self.current].as_mut().expect("lopende thread").again);
+        self.os.gpu.excuse(waited);
         let raw = self.mem.bytes(addr, ipc::MESSAGE as u64)?;
-        let Some(message) = ipc::parse(&raw) else { return Ok(code::INVALID_COMBINATION) };
+        let Some(message) = ipc::parse(&raw) else { return Ok(Some(code::INVALID_COMBINATION)) };
         let (os, mem) = (&mut self.os, &mut self.mem);
         const NO_OBJECT: u32 = 0x1_AC0A;
         let mut guard = session.lock().unwrap();
+        let domain = matches!(message, Message::Domain { .. });
         let answer = match message {
-            Message::Close => return Ok(code::OK),
+            Message::Close => return Ok(Some(code::OK)),
             Message::Control(req) => {
                 let reply = match req.id {
                     0 => {
@@ -1250,10 +1396,39 @@ impl Machine {
                 ipc::build(Ok(Reply::default()), Some(&[]))
             }
         };
+        if let Some(ticket) = self.os.postponed.take() {
+            let thread = self.threads[self.current].as_mut().expect("lopende thread");
+            (thread.chip, thread.again) = (Some(ticket), true);
+            // Terug naar de aanroep zelf; het bericht staat er nog.
+            thread.cpu.pc -= 4;
+            return Ok(None);
+        }
         self.mem.write(addr, &answer)?;
-        Ok(code::OK)
+        if let Some(reading) = self.os.reader.started.take() {
+            self.threads[self.current].as_mut().expect("lopende thread").reading = Some((reading, addr, domain));
+        }
+        Ok(Some(code::OK))
     }
 }
 
 /// Rechten van de drie delen van een programma: code, vaste gegevens en gegevens.
 pub(super) const SEGMENTS: [u64; 3] = [R | X, R, R | W];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_for_the_chip_always_ends() {
+        let mut machine = Machine::new(Start::default(), std::env::temp_dir().join("bestaat-niet"), None);
+        let first = machine.pick();
+        assert!(first.is_some());
+        let wait = |machine: &mut Machine, ticket| machine.threads[first.unwrap()].as_mut().unwrap().chip = Some(ticket);
+        wait(&mut machine, 1);
+        assert_eq!(machine.pick(), None, "opdracht 1 is nog niet af");
+        // Opdracht 0 is al af, zonder dat de chip via deze thread een beurt kreeg.
+        wait(&mut machine, 0);
+        assert!(!machine.os.gpu.is_busy());
+        assert_eq!(machine.pick(), first);
+    }
+}

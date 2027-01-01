@@ -49,6 +49,8 @@ pub struct Image {
     hash: u64,
     /// De videokaart heeft erin getekend en het geheugen weet dat nog niet.
     pub modified: bool,
+    /// Waar het programma er sindsdien zelf iets anders overheen zette: daar telt het geheugen.
+    holes: Vec<(u64, u64)>,
     /// Hoe nieuw de inhoud is, en wanneer voor het laatst naar anderen gekeken is.
     content: u64,
     looked: u64,
@@ -62,12 +64,16 @@ pub struct Image {
 pub struct Images {
     list: Vec<Option<Image>>,
     keys: HashMap<Key, usize>,
-    /// Beelden met `modified` aan.
-    newer: Vec<usize>,
+    /// Beelden met `modified` aan, met hun begin en eind: hier wordt bij elke opdracht in gezocht.
+    newer: Vec<(u64, u64, usize)>,
     clock: u64,
     epoch: u64,
     /// Hoe vaak een beeld via het geheugen moest omdat de indeling anders was.
     pub converted: u32,
+    /// Hoeveel beelden uit het geheugen kwamen, en hoe lang dat duurde.
+    pub loaded: (u32, std::time::Duration),
+    /// Wat er met beelden gebeurt, als we tussenbeelden vastleggen.
+    pub log: Option<Vec<String>>,
 }
 
 /// Snelle vingerafdruk.
@@ -157,6 +163,29 @@ fn merge(kind: Kind, depth: &[u8], stencil: &[u8]) -> Vec<u8> {
 }
 
 impl Images {
+    /// Is dit hele gebied van het beeld intussen door iets anders vervangen?
+    fn replaced(&self, id: usize, from: u64, to: u64) -> bool {
+        let image = self.get(id);
+        let (from, to) = (from.max(image.key.cpu), to.min(image.key.cpu + image.size));
+        image.holes.iter().any(|h| h.0 <= from && h.1 >= to)
+    }
+
+    /// Het programma zette zelf een heel plaatje in het geheugen, misschien over getekende beelden heen.
+    /// Die zijn daar dan oud. Ze eerst in het geheugen zetten zou alleen maar wachten op de videokaart zijn.
+    pub fn overwritten(&mut self, mem: &mut Memory, cpu: u64, len: u64) {
+        let hit: Vec<usize> = self.newer.iter().filter(|(start, end, _)| *start < cpu + len && *end > cpu).map(|o| o.2).collect();
+        for id in hit {
+            let (start, size) = (self.get(id).key.cpu, self.get(id).size);
+            let stamp = mem.watch(start, size);
+            let seen = mem.touches();
+            let image = self.get_mut(id);
+            (image.stamp, image.seen) = (stamp, seen);
+            if !image.holes.contains(&(cpu, cpu + len)) {
+                image.holes.push((cpu, cpu + len));
+            }
+        }
+    }
+
     pub fn get(&self, id: usize) -> &Image {
         self.list[id].as_ref().expect("bestaand beeld")
     }
@@ -221,7 +250,7 @@ impl Images {
         // SAFETY: het beeld is nieuw en van ons.
         unsafe { vk.device.cmd_pipeline_barrier(cmd, stages, stages, vk::DependencyFlags::empty(), &[], &[], &[start]) };
         let size = l.size() as u64;
-        let new = Image { vk: image, piece, key, size, views: HashMap::new(), stamp: 0, seen: u64::MAX, hash: 0, modified: false, content: 0, looked: 0, wrote: 0, used: 0 };
+        let new = Image { vk: image, piece, key, size, views: HashMap::new(), stamp: 0, seen: u64::MAX, hash: 0, modified: false, holes: Vec::new(), content: 0, looked: 0, wrote: 0, used: 0 };
         let id = self.list.iter().position(Option::is_none).unwrap_or_else(|| {
             self.list.push(None);
             self.list.len() - 1
@@ -269,6 +298,12 @@ impl Images {
     /// achter elkaar voor tussenbeelden van verschillende maten; wat daar in een andere indeling
     /// stond is dan afgedankt, en omzetten zou alleen maar wachten op de videokaart zijn.
     pub fn ready_for(&mut self, vk: &mut Vulkan, mem: &mut Memory, id: usize, over: bool) -> Result<()> {
+        if !over && !self.get(id).holes.is_empty() {
+            // Wordt er wel uit gelezen, dan moeten oud en nieuw samen.
+            self.save(vk, mem, id)?;
+            self.load(vk, mem, id, None)?;
+            self.clock += 1;
+        }
         self.look(vk, mem, id)?;
         if self.get(id).looked != self.clock {
             self.gather(vk, mem, id, over)?;
@@ -286,14 +321,14 @@ impl Images {
         let near: Vec<usize> = self
             .newer
             .iter()
-            .copied()
-            .filter(|o| *o != id && self.get(*o).key.cpu < to && self.get(*o).key.cpu + self.get(*o).size > from)
+            .filter(|(start, end, o)| *start < to && *end > from && *o != id)
+            .map(|o| o.2)
             .collect();
         for o in &near {
             self.look(vk, mem, *o)?;
         }
         let content = self.get(id).content;
-        let mut others: Vec<usize> = near.into_iter().filter(|o| self.get(*o).modified && self.get(*o).content > content).collect();
+        let mut others: Vec<usize> = near.into_iter().filter(|o| self.get(*o).modified && self.get(*o).content > content && !self.replaced(*o, from, to)).collect();
         if others.is_empty() {
             return Ok(());
         }
@@ -303,12 +338,25 @@ impl Images {
         if let Some(at) = others.iter().rposition(whole) {
             others.drain(..at);
         }
-        let plans: Option<Vec<_>> = others.iter().map(|o| Some((*o, self.plan(*o, id)?))).collect();
+        let mut plans: Vec<_> = others.iter().map(|o| (*o, self.plan(*o, id))).collect();
+        // Spellen tekenen eerst de grootste versie en maken daar de kleinere van. Is die net getekend, dan
+        // is wat er in een andere indeling nog onder de kleinere ligt een afgedankt tussenbeeld.
+        let first = |regions: &Option<Vec<vk::ImageCopy>>| regions.iter().flatten().any(|r| r.dst_subresource.mip_level == 0);
+        if let Some(at) = plans.iter().rposition(|p| first(&p.1)).filter(|_| self.get(id).key.layout.levels > 1) {
+            let mut n = 0;
+            plans.retain(|p| {
+                n += 1;
+                n > at || p.1.is_some()
+            });
+        }
+        let plans: Option<Vec<_>> = plans.into_iter().map(|(o, regions)| Some((o, regions?))).collect();
         if let Some(plans) = plans {
             vk.pause();
             let cmd = vk.main()?;
             vk.barrier(cmd);
             for (other, regions) in plans {
+                self.say(&format!("kopie van {} delen uit", regions.len()), other);
+                self.say("   naar", id);
                 self.copy(vk, cmd, other, id, &regions);
                 vk.barrier(cmd);
                 self.get_mut(other).used = vk.serial();
@@ -320,8 +368,10 @@ impl Images {
             return Ok(());
         }
         if over {
+            self.say("andere indeling, niet opgehaald voor", id);
             return Ok(());
         }
+        self.say("via het geheugen voor", id);
         // Andere indeling: via het geheugen, oudste eerst.
         self.converted += 1;
         if self.get(id).modified {
@@ -337,20 +387,44 @@ impl Images {
         Ok(())
     }
 
-    fn mark(&mut self, id: usize) {
-        if !self.get(id).modified {
-            self.get_mut(id).modified = true;
-            self.newer.push(id);
+    fn say(&mut self, what: &str, id: usize) {
+        if self.log.is_some() {
+            let image = self.get(id);
+            let (key, content) = (image.key, image.content);
+            let line = format!("{what} {:#x} {}x{} niveaus {} {:?} (stand {content})", key.cpu, key.layout.width, key.layout.height, key.layout.levels, key.vk);
+            self.log.iter_mut().for_each(|l| l.push(line.clone()));
         }
     }
 
-    /// De videokaart begint in dit beeld te tekenen.
-    pub fn begin(&mut self, id: usize) {
+    fn mark(&mut self, id: usize) {
+        if !self.get(id).modified {
+            let image = self.get_mut(id);
+            image.modified = true;
+            let (start, end) = (image.key.cpu, image.key.cpu + image.size);
+            self.newer.push((start, end, id));
+        }
+    }
+
+    /// De videokaart begint in dit beeld te tekenen. Wat er nu in het geheugen staat is vanaf hier oud:
+    /// sinds `ready` kan daar nog een ouder beeld naartoe geschreven zijn, en dat mag er niet overheen.
+    pub fn begin(&mut self, mem: &mut Memory, id: usize) {
+        let image = self.get(id);
+        if image.seen != mem.touches() {
+            let (cpu, size) = (image.key.cpu, image.size);
+            if mem.changed_since(cpu, size, image.stamp) {
+                let stamp = mem.watch(cpu, size);
+                let now = hash(&mem.bytes(cpu, size).unwrap_or_default());
+                let image = self.get_mut(id);
+                (image.stamp, image.hash) = (stamp, now);
+            }
+            self.get_mut(id).seen = mem.touches();
+        }
         self.clock += 1;
         self.mark(id);
         let clock = self.clock;
         let image = self.get_mut(id);
         (image.content, image.looked) = (clock, clock);
+        image.holes.clear();
         self.bury(id, false);
     }
 
@@ -360,10 +434,12 @@ impl Images {
         let top = self.get(id);
         let (from, to, content) = (top.key.cpu, top.key.cpu + top.size, top.content);
         let list = &mut self.list;
-        self.newer.retain(|o| {
-            let image = list[*o].as_mut().expect("bestaand beeld");
-            let (start, end) = (image.key.cpu, image.key.cpu + image.size);
-            if *o == id || image.content >= content || start >= to || end <= from {
+        self.newer.retain(|&(start, end, o)| {
+            if start >= to || end <= from || o == id {
+                return true;
+            }
+            let image = list[o].as_mut().expect("bestaand beeld");
+            if image.content >= content {
                 return true;
             }
             let under = start >= from && end <= to;
@@ -371,6 +447,7 @@ impl Images {
                 return true;
             }
             image.modified = false;
+            image.holes.clear();
             image.content = 0;
             if partly {
                 // Dwingt opnieuw laden af, ook als het geheugen toevallig hetzelfde lijkt.
@@ -405,7 +482,12 @@ impl Images {
             let now = hash(&raw);
             let image = self.get_mut(id);
             image.stamp = stamp;
-            if image.hash != now {
+            if !self.get(id).holes.is_empty() {
+                // Nog een wijziging erbij: voeg alles samen in het geheugen en begin daarvandaan.
+                self.save(vk, mem, id)?;
+                self.load(vk, mem, id, None)?;
+                self.clock += 1;
+            } else if self.get(id).hash != now {
                 self.load(vk, mem, id, Some(raw))?;
                 self.clock += 1;
             }
@@ -416,6 +498,8 @@ impl Images {
 
     /// Zet het geheugen van de Switch op de videokaart.
     fn load(&mut self, vk: &mut Vulkan, mem: &mut Memory, id: usize, raw: Option<Vec<u8>>) -> Result<()> {
+        self.say("laadt uit het geheugen", id);
+        let began = std::time::Instant::now();
         let image = self.list[id].as_mut().expect("bestaand beeld");
         let (key, size) = (image.key, image.size);
         let stamp = mem.watch(key.cpu, size);
@@ -424,7 +508,8 @@ impl Images {
         (image.stamp, image.hash, image.seen) = (stamp, hash(&raw), mem.touches());
         // Wat de videokaart elders nieuwer heeft komt hier nog overheen.
         (image.modified, image.content) = (false, 0);
-        self.newer.retain(|o| *o != id);
+        image.holes.clear();
+        self.newer.retain(|o| o.2 != id);
         let linear = key.layout.untile(&raw);
         drop(raw);
         let planes = if key.kind.has_stencil() {
@@ -472,6 +557,7 @@ impl Images {
                 }
             }
         }
+        self.loaded = (self.loaded.0 + 1, self.loaded.1 + began.elapsed());
         Ok(())
     }
 
@@ -488,14 +574,15 @@ impl Images {
         // Een ouder beeld dat er maar half onder ligt gaat eerst, anders is de rest daarvan kwijt.
         let top = self.get(id);
         let (start, end, content) = (top.key.cpu, top.key.cpu + top.size, top.content);
-        let half = |i: &Image| i.content < content && i.key.cpu < end && i.key.cpu + i.size > start && (i.key.cpu < start || i.key.cpu + i.size > end);
-        let mut older: Vec<usize> = self.newer.iter().copied().filter(|o| *o != id && half(self.get(*o))).collect();
+        let half = |from: u64, to: u64| from < end && to > start && (from < start || to > end);
+        let mut older: Vec<usize> = self.newer.iter().filter(|(from, to, o)| half(*from, *to) && *o != id && self.get(*o).content < content).map(|o| o.2).collect();
         older.sort_by_key(|o| self.get(*o).content);
         for o in older {
             if self.get(o).modified {
                 self.save(vk, mem, o)?;
             }
         }
+        self.say("schrijft naar het geheugen", id);
         let image = self.get(id);
         let (key, size, from) = (image.key, image.size, image.vk);
         let planes: &[(vk::ImageAspectFlags, u32)] =
@@ -526,7 +613,7 @@ impl Images {
         vk.wait(serial)?;
         // SAFETY: de videokaart is klaar met schrijven en de buffer blijft tot `discard` bestaan.
         let data = unsafe { std::slice::from_raw_parts(buffer.piece.host, total as usize) };
-        let plane = |n: usize| -> Vec<u8> { parts[n * key.layout.levels as usize..][..key.layout.levels as usize].iter().flat_map(|(at, len)| &data[*at..at + len]).copied().collect() };
+        let plane = |n: usize| -> Vec<u8> { parts[n * key.layout.levels as usize..][..key.layout.levels as usize].iter().map(|(at, len)| &data[*at..at + len]).collect::<Vec<_>>().concat() };
         let linear = if key.kind.has_stencil() { merge(key.kind, &plane(0), &plane(1)) } else { plane(0) };
         vk.discard(Garbage::Buffer(buffer));
         if let Ok(mut raw) = mem.bytes(key.cpu, size) {
@@ -534,12 +621,17 @@ impl Images {
             key.layout.tile(&linear, &mut raw);
             // Waar een ander beeld nieuwer is, blijft het geheugen zoals het was.
             let content = self.get(id).content;
-            for other in self.newer.iter().filter(|o| **o != id).map(|o| self.get(*o)).filter(|o| o.content > content) {
+            for other in self.newer.iter().filter(|o| o.2 != id).map(|o| self.get(o.2)).filter(|o| o.content > content) {
                 let (from, to) = (other.key.cpu.max(key.cpu), (other.key.cpu + other.size).min(key.cpu + size));
                 if from < to {
                     let part = (from - key.cpu) as usize..(to - key.cpu) as usize;
                     raw[part.clone()].copy_from_slice(&old[part]);
                 }
+            }
+            for (from, to) in &self.get(id).holes {
+                let (from, to) = ((*from).max(key.cpu), (*to).min(key.cpu + size));
+                let part = (from - key.cpu) as usize..(to - key.cpu) as usize;
+                raw[part.clone()].copy_from_slice(&old[part]);
             }
             let _ = mem.write(key.cpu, &raw);
             let stamp = mem.watch(key.cpu, size);
@@ -549,15 +641,19 @@ impl Images {
         }
         self.bury(id, true);
         self.get_mut(id).modified = false;
-        self.newer.retain(|o| *o != id);
+        self.get_mut(id).holes.clear();
+        self.newer.retain(|o| o.2 != id);
         Ok(())
     }
 
     /// Brengt het geheugen in dit gebied bij met wat de videokaart tekende.
     pub fn settle(&mut self, vk: &mut Vulkan, mem: &mut Memory, cpu: u64, len: u64) -> Result<()> {
-        let mut hit: Vec<usize> = self.newer.iter().copied().filter(|o| self.get(*o).key.cpu < cpu + len && self.get(*o).key.cpu + self.get(*o).size > cpu).collect();
+        let mut hit: Vec<usize> = self.newer.iter().filter(|(start, end, _)| *start < cpu + len && *end > cpu).map(|o| o.2).collect();
         hit.sort_by_key(|o| self.get(*o).content);
         for id in hit {
+            if self.replaced(id, cpu, cpu + len) {
+                continue;
+            }
             self.look(vk, mem, id)?;
             if self.get(id).modified {
                 self.save(vk, mem, id)?;
@@ -615,7 +711,7 @@ impl Images {
 
     /// Het nieuwste beeld dat op dit adres getekend is.
     pub fn drawn_at(&self, cpu: u64) -> Option<usize> {
-        self.newer.iter().copied().filter(|o| self.get(*o).key.cpu == cpu && !self.get(*o).key.kind.is_depth()).max_by_key(|o| self.get(*o).content)
+        self.newer.iter().filter(|o| o.0 == cpu).map(|o| o.2).filter(|o| !self.get(*o).key.kind.is_depth()).max_by_key(|o| self.get(*o).content)
     }
 
     /// Ruimt op wat lang niet gebruikt is, als het geheugen vol raakt.
@@ -651,6 +747,97 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nx::gpu::formats;
+    use crate::nx::mem::{Kind as Use, R, W};
+
+    /// Een beeld met kleinere versies, waarvan alleen de grootste net getekend is, over een groot oud beeld.
+    /// Dat hoort op de videokaart te blijven, zonder omweg langs het geheugen.
+    #[test]
+    fn a_fresh_first_level_needs_no_detour() {
+        let Ok(mut vk) = Vulkan::new() else { return };
+        let (mut images, mut mem) = (Images::default(), Memory::default());
+        let cpu = 0x10_0000;
+        assert!(mem.map(cpu, 0x4_0000, Use::Heap, R | W));
+        let format = formats::target(0xE0).unwrap();
+        let layout = |width, height, high, levels| Layout { width, height, depth: 1, layers: 1, levels, bytes: 4, block: (1, 1), high, deep: 0, pitch: 0, stride: 0 };
+        let old = images.find(&mut vk, &mut mem, cpu, layout(160, 180, 4, 1), &format, false).unwrap();
+        let top = images.find(&mut vk, &mut mem, cpu, layout(48, 48, 3, 1), &format, false).unwrap();
+        for id in [old, top] {
+            images.ready_for(&mut vk, &mut mem, id, true).unwrap();
+            images.begin(&mut mem, id);
+        }
+        let all = images.find(&mut vk, &mut mem, cpu, layout(40, 48, 3, 5), &format, false).unwrap();
+        images.ready(&mut vk, &mut mem, all).unwrap();
+        assert_eq!((images.converted, images.get(all).content), (0, images.get(top).content));
+        // Zonder verse grootste versie moet het oude beeld er wel in terug te vinden zijn.
+        images.begin(&mut mem, old);
+        images.ready(&mut vk, &mut mem, all).unwrap();
+        assert_eq!(images.converted, 1);
+        images.clear(&mut vk);
+    }
+
+    /// Het programma zet een plaatje over een deel van een getekend beeld: daar telt het plaatje, de rest
+    /// blijft wat getekend is, en zolang niemand dat leest hoeft er niets heen en weer.
+    #[test]
+    fn a_picture_over_a_drawing_keeps_the_rest() {
+        let Ok(mut vk) = Vulkan::new() else { return };
+        let (mut images, mut mem) = (Images::default(), Memory::default());
+        let cpu = 0x10_0000;
+        assert!(mem.map(cpu, 0x4_0000, Use::Heap, R | W));
+        let format = formats::target(0xD5).unwrap();
+        let layout = Layout { width: 128, height: 64, depth: 1, layers: 1, levels: 1, bytes: 4, block: (1, 1), high: 3, deep: 0, pitch: 0, stride: 0 };
+        mem.write(cpu, &[0x77; 0x8000]).unwrap();
+        let id = images.find(&mut vk, &mut mem, cpu, layout, &format, false).unwrap();
+        images.ready_for(&mut vk, &mut mem, id, true).unwrap();
+        images.begin(&mut mem, id);
+        mem.write(cpu, &[0x11; 0x1000]).unwrap();
+        images.overwritten(&mut mem, cpu, 0x1000);
+        let loads = images.loaded.0;
+        // Lezen uit het plaatje en opnieuw erin tekenen mag niets heen en weer schuiven.
+        images.settle(&mut vk, &mut mem, cpu, 0x1000).unwrap();
+        images.ready_for(&mut vk, &mut mem, id, true).unwrap();
+        assert!(images.get(id).modified && images.loaded.0 == loads);
+        // Het hele gebied lezen wel: plaatje vooraan, tekening erachter.
+        mem.write(cpu + 0x1000, &[0x22; 4]).unwrap();
+        images.settle(&mut vk, &mut mem, cpu, 0x8000).unwrap();
+        let raw = mem.bytes(cpu, 0x8000).unwrap();
+        assert!(raw[..0x1000].iter().all(|b| *b == 0x11) && raw[0x1000..].iter().all(|b| *b == 0x77));
+        images.clear(&mut vk);
+    }
+
+    /// Twee beelden op hetzelfde geheugen: het oude gaat pas naar het geheugen als het nieuwe al
+    /// klaargezet is om in te tekenen. De nieuwe tekening moet dan blijven staan.
+    #[test]
+    fn a_fresh_drawing_survives_writing_back_an_older_one() {
+        let Ok(mut vk) = Vulkan::new() else { return };
+        let (mut images, mut mem) = (Images::default(), Memory::default());
+        let cpu = 0x10_0000;
+        assert!(mem.map(cpu, 0x2_0000, Use::Heap, R | W));
+        let format = formats::target(0xD5).unwrap();
+        let layout = |width, height, high| Layout { width, height, depth: 1, layers: 1, levels: 1, bytes: 4, block: (1, 1), high, deep: 0, pitch: 0, stride: 0 };
+        let old = images.find(&mut vk, &mut mem, cpu, layout(128, 128, 2), &format, false).unwrap();
+        let new = images.find(&mut vk, &mut mem, cpu, layout(16, 16, 1), &format, false).unwrap();
+        let paint = |images: &Images, vk: &mut Vulkan, id, value| {
+            let cmd = vk.main().unwrap();
+            let color = vk::ClearColorValue { float32: [value; 4] };
+            // SAFETY: het beeld bestaat en staat in de algemene stand.
+            unsafe { vk.device.cmd_clear_color_image(cmd, images.get(id).vk, vk::ImageLayout::GENERAL, &color, &[super::super::vulkan::COLOR]) };
+            vk.barrier(cmd);
+        };
+        images.ready_for(&mut vk, &mut mem, old, true).unwrap();
+        images.begin(&mut mem, old);
+        paint(&images, &mut vk, old, 1.0);
+        images.ready_for(&mut vk, &mut mem, new, true).unwrap();
+        images.settle(&mut vk, &mut mem, cpu, 0x2_0000).unwrap();
+        assert_eq!(mem.read::<4>(cpu).unwrap(), [255; 4]);
+        images.begin(&mut mem, new);
+        paint(&images, &mut vk, new, 0.0);
+        images.ready(&mut vk, &mut mem, new).unwrap();
+        assert!(images.get(new).modified);
+        images.settle(&mut vk, &mut mem, cpu, 0x2_0000).unwrap();
+        assert_eq!(mem.read::<4>(cpu).unwrap(), [0; 4]);
+        images.clear(&mut vk);
+    }
 
     #[test]
     fn depth_survives_the_conversion() {

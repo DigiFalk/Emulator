@@ -1,6 +1,7 @@
 //! Geluid van Switch-programma's: los geluid (`audout`) en de mengtafel van het systeem (`audren`).
 
 mod mixer;
+mod tape;
 
 use super::ipc::{Reply, Request};
 use super::kernel::{Event, Os};
@@ -41,6 +42,7 @@ pub enum Part {
 pub struct Audio {
     outputs: Vec<Weak<Mutex<Output>>>,
     renderers: Vec<Weak<Mutex<Renderer>>>,
+    tape: tape::Tape,
 }
 
 impl Audio {
@@ -58,7 +60,15 @@ impl Audio {
         for renderer in self.renderers.iter().filter_map(Weak::upgrade) {
             renderer.lock().unwrap().mix(mem, &mut out);
         }
-        Some(out.map(|s| s.map(|v| v.clamp(-1.0, 1.0))))
+        let out = out.map(|s| s.map(|v| v.clamp(-1.0, 1.0)));
+        let renderers = &self.renderers;
+        self.tape.add(&out, || renderers.iter().filter_map(Weak::upgrade).map(|r| r.lock().unwrap().describe()).collect());
+        Some(out)
+    }
+
+    /// Hoe vaak het spel sinds de vorige keer te laat was met het vervolg van een geluid.
+    pub fn late(&mut self) -> u32 {
+        self.renderers.iter().filter_map(Weak::upgrade).map(|r| std::mem::take(&mut r.lock().unwrap().late)).sum()
     }
 
     pub fn active(&self) -> bool {
@@ -330,7 +340,7 @@ mod tests {
             mem.write(0x10_0000 + i * 4, &value).unwrap();
         }
         let output = Arc::new(Mutex::new(Output::new(2)));
-        let mut audio = Audio { outputs: vec![Arc::downgrade(&output)], renderers: Vec::new() };
+        let mut audio = Audio { outputs: vec![Arc::downgrade(&output)], renderers: Vec::new(), ..Audio::default() };
         {
             let mut o = output.lock().unwrap();
             o.queue.extend([Piece { tag: 7, addr: 0x10_0000, size: 400 }, Piece { tag: 8, addr: 0x10_0000 + 400, size: 800 }, Piece { tag: 9, addr: 0xBAD_0000, size: 3 }]);

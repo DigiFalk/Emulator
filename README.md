@@ -6,7 +6,7 @@ en kiest zelf wat nodig is.
 
 **Stand van zaken:** voor Switch bouwen we een eigen kern, vanaf nul. Die draait nu eenvoudige
 zelfgemaakte programma's (`.nro`) met beeld en knoppen. Eigen spellen (`.nsp`, `.xci`) opent hij met je eigen
-keys, maar **commerciële games zijn nog niet speelbaar**. Game Boy, Game Boy
+keys, maar **van commerciële games is alleen het begin van Super Mario Odyssey geprobeerd**. Game Boy, Game Boy
 Color en Game Boy Advance hebben ook een eigen kern, met geluid en opgeslagen spellen. De andere consoles
 gebruiken voorlopig losse emulators ("engines"), tot ze een eigen kern hebben.
 
@@ -39,10 +39,12 @@ keys, BIOS of games. Die komen altijd van de gebruiker zelf, van eigen hardware 
 | Vast beeldritme: standaard 30 beelden per seconde, altijd even lang in beeld (`src/pacer.rs`) | werkt |
 | Laadscherm: code vooraf vertalen en beelden op voorraad | werkt |
 | Grafische chip naar Vulkan (`src/nx/gpu`) | de basis werkt: opdrachten, shaders, rekenshaders, texturen (ook ASTC), 3D-beelden, dieptebuffer en doorschijnendheid. Ontbreekt: geometrie- en tessellatieshaders, MSAA |
-| Shaders vooraf omzetten in het laadscherm | nog niet |
+| Shaders vooraf omzetten in het laadscherm | nog niet; wat nieuw is wordt naast het spel gemaakt en op schijf bewaard |
+| Filmpjes die als videobestand in een spel zitten | nog niet: het beeld blijft zwart |
+| Aan de tv of in de hand | spellen tekenen standaard zoals aan de tv (scherper); met `HRG_GEDOKT=0` zoals in de hand (lichter) |
 | Geluid | los geluid en de mengtafel met stemmen, filters en verdelers werken. Nog niet: effecten die het spel zelf uitrekent, galm, echo, begrenzer en gecomprimeerde spraak (Opus) |
 | Processorkernen tegelijk laten draaien (nu doet één kern van de pc het werk van alle Switch-kernen) | nog niet |
-| Laden van .nsp/.xci met eigen keys | werkt met nagemaakte pakketten; nog niet met een echt spel getest. Kan nog niet: updates en DLC, 32-bits spellen, pakketten met weggelaten of gecomprimeerde delen |
+| Laden van .nsp/.xci met eigen keys | werkt, getest met één echt spel. Kan nog niet: updates en DLC, 32-bits spellen, pakketten met weggelaten of gecomprimeerde delen |
 
 De processor wordt per instructie vergeleken met qemu (Cortex-A57, het type in de Switch). De
 testbestanden komen uit `tests/nx/build.py`; het homebrew-programma `demo.nro` uit

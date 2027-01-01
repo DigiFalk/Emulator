@@ -50,17 +50,17 @@ fn run() -> Result<(), String> {
         print_list(&config);
         return Ok(());
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(emulator::NAME)
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).map_err(|e| e.to_string())?)
-            .with_app_id("digifalk-emulator")
-            .with_inner_size([1280.0, 800.0])
-            // In een venster vullen we het scherm, maar blijven titelbalk en taakbalk zichtbaar.
-            .with_maximized(!config.fullscreen && !windowed)
-            .with_fullscreen(config.fullscreen && !windowed),
-        ..Default::default()
-    };
+    let full = config.fullscreen && !windowed;
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(emulator::NAME)
+        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).map_err(|e| e.to_string())?)
+        .with_app_id("digifalk-emulator")
+        // In een venster vullen we het scherm, maar blijven titelbalk en taakbalk zichtbaar.
+        .with_maximized(!config.fullscreen && !windowed)
+        .with_fullscreen(full);
+    // Met een maat erbij blijft volledig scherm op Windows in die maat hangen, zonder titelbalk.
+    let viewport = if full { viewport } else { viewport.with_inner_size([1280.0, 800.0]) };
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(emulator::NAME, options, Box::new(|cc| Ok(Box::new(App::new(cc, config, config_path)))))
         .map_err(|e| e.to_string())
 }

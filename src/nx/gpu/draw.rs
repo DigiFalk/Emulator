@@ -7,6 +7,7 @@ use super::pipelines::Improver;
 use super::shader::{self, Options, Stage, CONST_SLOTS, HANDLES, STAGE_BINDINGS, STORAGE_FIRST};
 use super::texture::Layout;
 use super::textures::{self, compare};
+use super::trail::Trail;
 use super::vulkan::{Buffer, Garbage, Result, Vulkan};
 use super::work::{Kind as Did, Work};
 use super::Space;
@@ -99,16 +100,33 @@ impl Renderer {
         }
     }
 
-    pub fn new_batch(&mut self) {}
-
     /// Zorgt dat het geheugen klopt voordat iets anders dan de videokaart het leest.
     pub fn waited(&self) -> Duration {
         if let State::Ready(p) = &self.state { p.vk.waited.take() } else { Duration::ZERO }
     }
 
+    /// Plaatjes uit het geheugen en vertaalde shaders: hoeveel, en hoe lang dat duurde.
+    pub fn prepared(&mut self) -> [(u32, Duration); 2] {
+        if let State::Ready(p) = &mut self.state { [std::mem::take(&mut p.images.loaded), p.translated.take()] } else { Default::default() }
+    }
+
     /// Hoe vaak een beeld sinds de vorige keer langs het geheugen moest.
     pub fn converted(&mut self) -> u32 {
         if let State::Ready(p) = &mut self.state { std::mem::take(&mut p.images.converted) } else { 0 }
+    }
+
+    /// Een regel in de lijst bij de tussenbeelden, als die gemaakt wordt.
+    pub fn note(&mut self, line: impl FnOnce() -> String) {
+        if let State::Ready(p) = &mut self.state {
+            p.trail.note(line);
+        }
+    }
+
+    /// Zie `Images::overwritten`.
+    pub fn overwritten(&mut self, mem: &mut Memory, cpu: u64, len: u64) {
+        if let State::Ready(p) = &mut self.state {
+            p.images.overwritten(mem, cpu, len);
+        }
     }
 
     pub fn settle(&mut self, mem: &mut Memory, cpu: u64, len: u64) {
@@ -141,6 +159,12 @@ impl Renderer {
         }
         self.work.presented(cpu, drawn);
     }
+    /// Of `picture` meteen antwoord geeft, zonder op de videokaart te wachten.
+    pub fn finished(&self, cpu: u64) -> bool {
+        let State::Ready(p) = &self.state else { return true };
+        p.shots.iter().find(|s| s.cpu == cpu).is_none_or(|s| p.vk.passed(s.serial))
+    }
+
     pub fn picture(&mut self, cpu: u64) -> Option<(usize, usize, Vec<u8>)> {
         match &mut self.state {
             State::Ready(p) => p.picture(cpu),
@@ -165,7 +189,7 @@ struct Place {
     seen: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub struct Blend {
     on: bool,
     color: [u32; 3],
@@ -237,9 +261,13 @@ type Sockets = (bool, [Vec<u32>; 4]);
 struct Painter {
     vk: Vulkan,
     images: Images,
-    places: HashMap<(u64, Stage), Place>,
+    /// Vertaalde shaders sinds het vorige verslag.
+    translated: std::cell::Cell<(u32, Duration)>,
+    /// Waar een shader staat, met welke kop (alleen bij rekenprogramma's).
+    places: HashMap<(u64, Stage, Option<[u32; shader::HEADER]>), Place>,
     programs: HashMap<u64, Rc<Program>>,
-    pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    /// Leeg zolang het programma nog naast het spel gemaakt wordt.
+    pipelines: HashMap<PipelineKey, Option<vk::Pipeline>>,
     computers: HashMap<vk::ShaderModule, vk::Pipeline>,
     improver: Improver,
     /// Per gebruikte aansluitingen: constanten, beelden en opslagbuffers.
@@ -247,6 +275,9 @@ struct Painter {
     samplers: HashMap<[u32; 8], vk::Sampler>,
     stored: HashMap<(u64, u64, u32), Stored>,
     pass: Option<(Vec<vk::ImageView>, vk::ImageView)>,
+    trail: Trail,
+    /// De kleurdoelen van de lopende ronde, als we tussenbeelden vastleggen.
+    traced: Vec<(usize, Format)>,
     bound: vk::Pipeline,
     draws: u32,
     shots: VecDeque<Shot>,
@@ -273,6 +304,7 @@ impl Painter {
             improver: Improver::new(vk.device.clone(), vk.pipelines),
             vk,
             images: Images::default(),
+            translated: Default::default(),
             places: HashMap::new(),
             programs: HashMap::new(),
             pipelines: HashMap::new(),
@@ -281,6 +313,8 @@ impl Painter {
             samplers: HashMap::new(),
             stored: HashMap::new(),
             pass: None,
+            trail: Trail::new(),
+            traced: Vec::new(),
             bound: vk::Pipeline::null(),
             draws: 0,
             shots: VecDeque::new(),
@@ -377,7 +411,7 @@ impl Painter {
     }
 
     /// Begint een tekenronde met deze doelen, of gaat door met de lopende.
-    fn begin(&mut self, targets: &Targets) -> Go<vk::CommandBuffer> {
+    fn begin(&mut self, mem: &mut Memory, targets: &Targets) -> Go<vk::CommandBuffer> {
         let cmd = self.vk.main()?;
         let null = vk::ImageView::null();
         let key = (targets.colors.iter().map(|c| c.map_or(null, |c| c.1)).collect::<Vec<_>>(), targets.depth.map_or(null, |d| d.1));
@@ -387,6 +421,13 @@ impl Painter {
         self.vk.pause();
         self.vk.barrier(cmd);
         self.images.waited();
+        if self.pass.as_ref() != Some(&key) {
+            self.trace(cmd)?;
+            if self.trail.on {
+                self.trail.pass();
+                self.traced = targets.colors.iter().flatten().map(|c| (c.0, c.2)).collect();
+            }
+        }
         let attach = |view| {
             vk::RenderingAttachmentInfo::default()
                 .image_view(view)
@@ -407,11 +448,25 @@ impl Painter {
         unsafe { self.vk.device.cmd_begin_rendering(cmd, &info) };
         self.vk.drawing = true;
         for (id, ..) in targets.colors.iter().flatten().chain(&targets.depth) {
-            self.images.begin(*id);
+            self.images.begin(mem, *id);
         }
         self.pass = Some(key);
         self.bound = vk::Pipeline::null();
         Ok(cmd)
+    }
+
+    /// Bewaart de doelen van de vorige ronde, als daarom gevraagd is.
+    fn trace(&mut self, cmd: vk::CommandBuffer) -> Result<()> {
+        let list = std::mem::take(&mut self.traced);
+        for (id, format) in &list {
+            let image = self.images.get(*id);
+            let layout = image.key.layout;
+            self.trail.copy(&mut self.vk, cmd, image.vk, image.key.cpu, (layout.width, layout.height), (format.vk, format.bytes))?;
+        }
+        if !list.is_empty() {
+            self.vk.barrier(cmd);
+        }
+        Ok(())
     }
 
     fn scissor(regs: &Regs, extent: (u32, u32), enabled: bool) -> vk::Rect2D {
@@ -463,7 +518,7 @@ impl Painter {
         if list.is_empty() {
             return Ok(());
         }
-        let cmd = self.begin(&targets)?;
+        let cmd = self.begin(mem, &targets)?;
         for (id, ..) in targets.colors.iter().flatten().chain(&targets.depth) {
             self.images.wrote(*id);
         }
@@ -478,9 +533,9 @@ impl Painter {
     /// `given` is de kop van een rekenprogramma; de andere hebben die voor hun code staan.
     fn program(&mut self, mem: &mut Memory, space: &Space, va: u64, stage: Stage, given: Option<[u32; shader::HEADER]>) -> Go<Rc<Program>> {
         let (cpu, left) = space.find(va).ok_or("shader buiten het geheugen")?;
-        let key = (cpu, stage);
+        let key = (cpu, stage, given);
         let touches = mem.touches();
-        if let Some(place) = self.places.get_mut(&key).filter(|p| given.is_none_or(|h| h == p.program.header)) {
+        if let Some(place) = self.places.get_mut(&key) {
             if place.seen == touches {
                 return Ok(place.program.clone());
             }
@@ -526,9 +581,12 @@ impl Painter {
         }
         let code = &program.code[program.start..];
         let fetch = |pc: u32| code.get(pc as usize..pc as usize + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+        let began = Instant::now();
         let made = shader::translate(stage, &program.header, fetch, &options)?;
         // SAFETY: de code komt van onze eigen vertaler.
         let module = unsafe { self.vk.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&made.code), None)? };
+        let (count, time) = self.translated.get();
+        self.translated.set((count + 1, time + began.elapsed()));
         program.modules.borrow_mut().insert(options, module);
         Ok(module)
     }
@@ -653,6 +711,7 @@ impl Painter {
         let cpu = place(space, t.va, t.layout.size() as u64)?;
         let id = self.images.find(&mut self.vk, mem, cpu, t.layout, &t.format, false)?;
         self.images.ready(&mut self.vk, mem, id)?;
+        self.trail.note(|| format!("leest {cpu:#x} {}x{}x{} lagen {} niveaus {}, vanaf {} {:?} {:?}", t.layout.width, t.layout.height, t.layout.depth, t.layout.layers, t.layout.levels, t.first_level, t.format.vk, t.swizzle));
         if self.images.must_wait(id) {
             self.vk.pause();
             let cmd = self.vk.main()?;
@@ -945,8 +1004,14 @@ impl Painter {
             clamp: self.vk.can.depth_clamp && regs[0x64F] >> 3 & 3 != 0,
             coverage: regs[0x54F] & 1 != 0,
         };
-        let pipeline = self.pipeline(key, work)?;
-        let cmd = self.begin(&targets)?;
+        // Een los voorwerp in een grote scène komt het volgende beeld weer langs. Alles over het hele
+        // beeld, en wat maar één keer getekend wordt (schaduwkaarten, spiegelingen), moet er wel meteen zijn.
+        let scene = targets.depth.is_some() && regs[0x4B3] & 1 != 0 && targets.colors.iter().any(Option::is_some) && targets.extent.0 >= 640;
+        let Some(pipeline) = self.pipeline(key, work.hasty && scene && draw.count > 6, work)? else {
+            work.skipped += 1;
+            return Ok(());
+        };
+        let cmd = self.begin(mem, &targets)?;
         let color = targets.colors.iter().enumerate().filter_map(|(i, c)| c.map(|c| (i, c.0)));
         for (i, id) in color {
             if blend(regs, (regs[0x487] >> (4 + i * 3) & 7) as usize).mask != 0 {
@@ -982,6 +1047,11 @@ impl Painter {
             }
         }
         work.did(Did::Draw, self.describe(&targets));
+        self.trail.images(&mut self.images);
+        if self.trail.on && targets.extent.0 <= 400 && targets.depth.is_none() {
+            self.explain(mem, space, engine, &targets, fragment_info, scissor);
+        }
+        self.trail.note(|| format!("tekent met {:x}/{:x}", hash(&vertex.code), fragment.as_ref().map_or(0, |f| hash(&f.code))));
         self.draws += 1;
         if self.draws >= 500 || self.vk.ring_used() > 64 << 20 {
             // Geef de videokaart vast werk in plaats van alles op te sparen.
@@ -990,15 +1060,30 @@ impl Painter {
         Ok(())
     }
 
+    /// Alles wat de uitkomst van een eenvoudige tekenopdracht bepaalt, voor de lijst bij de tussenbeelden.
+    fn explain(&mut self, mem: &mut Memory, space: &Space, engine: &Engine3d, targets: &Targets, info: Option<&shader::Info>, scissor: vk::Rect2D) {
+        let regs = &engine.regs;
+        let view: [f32; 6] = std::array::from_fn(|i| regs.float(0x280 + i));
+        let constant: [f32; 4] = std::array::from_fn(|i| regs.float(0x4C7 + i));
+        self.trail.note(|| format!("beeldvak {view:?} uitsnede {scissor:?}"));
+        for i in 0..targets.colors.len() {
+            self.trail.note(|| format!("doel {i}: {:x?} vast {constant:?}", blend(regs, (regs[0x487] >> (4 + i * 3) & 7) as usize)));
+        }
+        for (slot, size) in info.iter().flat_map(|i| i.consts.iter().enumerate()).filter(|(_, size)| **size > 0) {
+            let source = engine.consts[4][slot];
+            let mut raw = vec![0; source.size.min(*size).min(512) as usize & !3];
+            if space.read(mem, source.va, &mut raw).is_ok() {
+                let list: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                self.trail.note(|| format!("constanten {slot}: {list:?}"));
+            }
+        }
+    }
+
     fn send(&mut self) -> Result<u64> {
         self.draws = 0;
         self.images.waited();
         let serial = self.vk.submit()?;
-        while let Some((key, better)) = self.improver.ready() {
-            if let Some(old) = self.pipelines.insert(key, better) {
-                self.vk.discard(Garbage::Pipeline(old));
-            }
-        }
+        self.collect();
         let old: Vec<_> = self.stored.iter().filter(|(_, s)| s.used + 60 < serial).map(|(k, _)| *k).collect();
         for key in old {
             if let Some(Stored { spot: Spot::Own(buffer), .. }) = self.stored.remove(&key) {
@@ -1031,26 +1116,48 @@ impl Painter {
         Ok(made)
     }
 
-    fn pipeline(&mut self, key: PipelineKey, work: &mut Work) -> Go<vk::Pipeline> {
+    /// Haalt op wat er naast het spel gemaakt is.
+    fn collect(&mut self) {
+        while let Some((key, better)) = self.improver.ready() {
+            if let Some(Some(old)) = self.pipelines.insert(key, Some(better)) {
+                self.vk.discard(Garbage::Pipeline(old));
+            }
+        }
+    }
+
+    /// Het tekenprogramma; niets als dit voorwerp mag wachten (`later`) en het nog niet klaar is.
+    fn pipeline(&mut self, key: PipelineKey, later: bool, work: &mut Work) -> Go<Option<vk::Pipeline>> {
         use vk::PipelineCreateFlags as F;
-        if let Some(p) = self.pipelines.get(&key) {
-            return Ok(*p);
+        match self.pipelines.get(&key) {
+            Some(Some(p)) => return Ok(Some(*p)),
+            Some(None) => {
+                self.collect();
+                if let Some(Some(p)) = self.pipelines.get(&key) {
+                    return Ok(Some(*p));
+                }
+                if later {
+                    return Ok(None);
+                }
+            }
+            None => {}
         }
         if key.bindings.iter().any(|b| b.1 && b.2 != 1) && !self.vk.can.divisor {
             return Err("gegevens om de zoveel exemplaren".into());
         }
         let began = Instant::now();
-        let (device, cache) = (&self.vk.device, self.vk.pipelines);
-        let known = if self.vk.can.only_known { build(device, cache, &key, F::FAIL_ON_PIPELINE_COMPILE_REQUIRED) } else { Err(vk::Result::PIPELINE_COMPILE_REQUIRED) };
-        let pipeline = match known {
-            Ok(p) => p,
+        let pipeline = match self.vk.can.only_known.then(|| self.improver.known(&key)).flatten() {
+            Some(p) => p,
+            None if later && self.improver.start(key.clone()) => {
+                self.pipelines.insert(key, None);
+                return Ok(None);
+            }
             // Eerst vlot, de goede versie volgt vanzelf.
-            Err(_) if self.improver.improve(key.clone()) => build(device, cache, &key, F::DISABLE_OPTIMIZATION)?,
-            Err(_) => build(device, cache, &key, F::empty())?,
+            None if self.improver.improve(key.clone()) => self.improver.build(&key, F::DISABLE_OPTIMIZATION)?,
+            None => self.improver.build(&key, F::empty())?,
         };
         work.built(began.elapsed());
-        self.pipelines.insert(key, pipeline);
-        Ok(pipeline)
+        self.pipelines.insert(key, Some(pipeline));
+        Ok(Some(pipeline))
     }
 
     // ---- Rekenen ----
@@ -1161,7 +1268,7 @@ impl Painter {
         self.images.waited();
         for ((id, ..), (_, written)) in surfaces.iter().zip(&info.surfaces) {
             if *written {
-                self.images.begin(*id);
+                self.images.begin(mem, *id);
             }
         }
         // SAFETY: alles wat hier gebonden wordt leeft tot deze beurt klaar is.
@@ -1174,6 +1281,7 @@ impl Painter {
         }
         self.vk.barrier(cmd);
         work.computed += 1;
+        self.trail.note(|| format!("rekent met {:x}", hash(&program.code)));
         if results.is_empty() {
             return Ok(());
         }
@@ -1289,7 +1397,7 @@ impl Painter {
         let cmd = self.vk.main()?;
         self.vk.barrier(cmd);
         self.images.waited();
-        self.images.begin(ids[1]);
+        self.images.begin(mem, ids[1]);
         let general = vk::ImageLayout::GENERAL;
         // SAFETY: beide hoeken liggen binnen de beelden.
         unsafe { self.vk.device.cmd_blit_image(cmd, self.images.get(ids[0]).vk, general, self.images.get(ids[1]).vk, general, &[region], filter) };
@@ -1333,6 +1441,7 @@ impl Painter {
         self.vk.pause();
         let cmd = self.vk.main()?;
         self.vk.barrier(cmd);
+        self.trace(cmd)?;
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
             .image_extent(vk::Extent3D { width: key.layout.width, height: key.layout.height, depth: 1 });
@@ -1340,6 +1449,12 @@ impl Painter {
         unsafe { self.vk.device.cmd_copy_image_to_buffer(cmd, self.images.get(id).vk, vk::ImageLayout::GENERAL, buffer.vk, &[region]) };
         self.images.trim(&mut self.vk, mem, 2 << 30)?;
         let serial = self.send()?;
+        if self.trail.on {
+            self.vk.wait(serial)?;
+        }
+        self.trail.images(&mut self.images);
+        self.trail.finish(&mut self.vk);
+        self.images.log = self.trail.on.then(Vec::new);
         self.shots.push_back(Shot { cpu, buffer, size, extent, format: key.vk, serial });
         Ok(())
     }
@@ -1380,7 +1495,7 @@ impl Drop for Painter {
             }
             let d = &self.vk.device;
             self.computers.values().for_each(|p| d.destroy_pipeline(*p, None));
-            self.pipelines.values().for_each(|p| d.destroy_pipeline(*p, None));
+            self.pipelines.values().flatten().for_each(|p| d.destroy_pipeline(*p, None));
             for (set, layout) in self.layouts.values() {
                 d.destroy_pipeline_layout(*layout, None);
                 d.destroy_descriptor_set_layout(*set, None);

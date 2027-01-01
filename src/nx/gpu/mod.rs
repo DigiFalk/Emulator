@@ -11,6 +11,8 @@ pub mod shader;
 mod spirv;
 mod texture;
 mod textures;
+mod trail;
+mod video;
 mod vulkan;
 mod work;
 
@@ -19,7 +21,8 @@ use super::kernel::Event;
 use super::mem::{Fault, Memory};
 use channel::Channel;
 use draw::Renderer;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 pub const OK: u32 = 0;
 pub const NOT_IMPLEMENTED: u32 = 1;
@@ -100,6 +103,7 @@ enum Device {
     GpuControl,
     AddressSpace,
     Channel(usize),
+    Video(video::Engine),
 }
 
 pub struct Gpu {
@@ -108,7 +112,20 @@ pub struct Gpu {
     channels: Vec<Channel>,
     syncpoints: [u32; SYNCPOINTS],
     renderer: Renderer,
-    started: std::time::Instant,
+    video: video::Video,
+    started: Instant,
+    /// Zolang de chip bezig is staat zijn klok stil: hoe lang al, en sinds wanneer nu. Zo lijkt hij
+    /// oneindig snel; anders gaat een spel dat meet hoe lang hij bezig is in minder beeldpunten tekenen.
+    stopped: Duration,
+    stopped_at: Option<Instant>,
+    /// Opdrachten die nog niet af zijn, op volgorde: (kanaal, ophogen van het wachtpunt, tijd).
+    queue: VecDeque<(usize, u32, u64)>,
+    /// Zoveel opdrachten zijn er aangenomen en afgemaakt.
+    accepted: u64,
+    done: u64,
+    excused: bool,
+    /// De thread die nu iets vraagt gaf een opdracht met dit nummer, en moet daarop wachten.
+    ticket: Option<u64>,
     /// Wat er gevraagd is en nog niet kan.
     pub gaps: BTreeSet<String>,
 }
@@ -121,7 +138,15 @@ impl Default for Gpu {
             channels: Vec::new(),
             syncpoints: [0; SYNCPOINTS],
             renderer: Renderer::default(),
-            started: std::time::Instant::now(),
+            video: video::Video::default(),
+            started: Instant::now(),
+            stopped: Duration::ZERO,
+            stopped_at: None,
+            queue: VecDeque::new(),
+            accepted: 0,
+            done: 0,
+            ticket: None,
+            excused: false,
             gaps: BTreeSet::new(),
         }
     }
@@ -162,7 +187,7 @@ impl Gpu {
                 self.channels.push(Channel::new(self.channels.len() as u32 + 8));
                 Device::Channel(self.channels.len() - 1)
             }
-            _ => return None,
+            _ => Device::Video(video::Engine::new(path)?),
         };
         let at = self.devices.iter().position(Option::is_none).unwrap_or_else(|| {
             self.devices.push(None);
@@ -178,7 +203,7 @@ impl Gpu {
         }
     }
 
-    /// De chip is in onze volgorde altijd al klaar, dus elk sein staat meteen aan.
+    /// Wie opdrachten geeft gaat pas verder als ze klaar zijn, dus elk sein staat meteen aan.
     pub fn event(&self) -> Event {
         Event::new(true)
     }
@@ -198,17 +223,52 @@ impl Gpu {
     pub fn ioctl(&mut self, mem: &mut Memory, maps: &mut Vec<Option<Map>>, fd: u32, request: u32, data: &mut [u8], extra: &[u8]) -> u32 {
         let Some(device) = self.devices.get((fd as usize).wrapping_sub(1)).copied().flatten() else { return BAD_PARAMETER };
         let request = request & 0xFFFF;
+        // Intussen kan er op hetzelfde kanaal alweer iets liggen; dat moet wel eerst af.
+        let excused = std::mem::take(&mut self.excused) && matches!(device, Device::Map | Device::AddressSpace);
+        if !excused && self.must_wait(device, request, data) {
+            self.finish(mem);
+        }
         let status = match device {
             Device::Map => buffers(maps, request, data),
             Device::Control => self.control(request, data),
             Device::GpuControl => self.gpu_control(request, data),
             Device::AddressSpace => self.address_space(maps, request, data),
-            Device::Channel(n) => self.channel(mem, n, request, data, extra),
+            Device::Channel(n) => self.channel(n, request, data, extra),
+            Device::Video(engine) => self.video.ioctl(engine, &mut self.syncpoints, &mut self.gaps, maps, request, data),
         };
         status.unwrap_or_else(|| {
             self.missing(format!("videodriver {device:?}, opdracht {request:#06x}"));
             NOT_IMPLEMENTED
         })
+    }
+
+    /// Een andere thread kan iets vragen terwijl de chip nog bezig is. Geheugen weghalen en wachten
+    /// op een punt dat nog komt kan pas als hij klaar is.
+    fn must_wait(&self, device: Device, request: u32, data: &[u8]) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        match (device, request) {
+            // Op een vrije plek iets erbij zetten stoort de chip niet.
+            (Device::AddressSpace, 0x4106) => u32_at(data, 0) & 1 != 0,
+            (Device::Map, 0x0105) | (Device::AddressSpace, 0x4103 | 0x4105 | 0x4114) => true,
+            (Device::Control, 0x16 | 0x19 | 0x1D) => {
+                self.syncpoints.get(u32_at(data, 0) as usize).is_some_and(|now| u32_at(data, 4).wrapping_sub(*now) as i32 > 0)
+            }
+            (Device::Channel(n), 0x4808 | 0x481B) => self.queue.iter().any(|(busy, ..)| *busy == n),
+            _ => false,
+        }
+    }
+
+    /// Moet deze vraag wachten, dan tot welke opdracht af is. Zo staat alleen de vrager stil en niet alles.
+    pub fn postpone(&self, fd: u32, request: u32, data: &[u8]) -> Option<u64> {
+        let device = self.devices.get((fd as usize).wrapping_sub(1)).copied().flatten()?;
+        (!self.excused && self.must_wait(device, request & 0xFFFF, data)).then_some(self.accepted)
+    }
+
+    /// De volgende vraag heeft al gewacht. Alleen wie zelf werk geeft moet nog op zijn eigen kanaal wachten.
+    pub fn excuse(&mut self, waited: bool) {
+        self.excused = waited;
     }
 
     fn control(&mut self, request: u32, data: &mut [u8]) -> Option<u32> {
@@ -255,7 +315,8 @@ impl Gpu {
 
     /// De klok van de videochip loopt op 614,4 MHz.
     fn ticks(&self) -> u64 {
-        (self.started.elapsed().as_nanos() * 384 / 625) as u64
+        let now = self.stopped_at.unwrap_or_else(Instant::now);
+        ((now - self.started).saturating_sub(self.stopped).as_nanos() * 384 / 625) as u64
     }
 
     fn address_space(&mut self, maps: &[Option<Map>], request: u32, data: &mut [u8]) -> Option<u32> {
@@ -329,7 +390,7 @@ impl Gpu {
         Some(OK)
     }
 
-    fn channel(&mut self, mem: &mut Memory, n: usize, request: u32, data: &mut [u8], extra: &[u8]) -> Option<u32> {
+    fn channel(&mut self, n: usize, request: u32, data: &mut [u8], extra: &[u8]) -> Option<u32> {
         let point = self.channels[n].syncpoint;
         match request {
             0x4801 | 0x4803 | 0x480B | 0x480C | 0x480D | 0x4714 => {}
@@ -341,21 +402,61 @@ impl Gpu {
             }
             0x4808 | 0x481B => {
                 let (count, flags) = (u32_at(data, 8) as usize, u32_at(data, 12));
-                let entries: Vec<u64> = if request == 0x4808 { &data[24..] } else { extra }.as_chunks().0.iter().take(count).map(|b| u64::from_le_bytes(*b)).collect();
+                let entries: VecDeque<u64> = if request == 0x4808 { &data[24..] } else { extra }.as_chunks().0.iter().take(count).map(|b| u64::from_le_bytes(*b)).collect();
                 let add = if flags & 0x100 != 0 { u32_at(data, 20) } else { 0 };
+                let add = add.wrapping_add(if flags & 2 != 0 { 2 } else { 0 });
+                self.channels[n].submit(entries);
                 let time = self.ticks();
-                let mut chip = channel::Chip { mem, space: &self.space, renderer: &mut self.renderer, gaps: &mut self.gaps, time };
-                let began = std::time::Instant::now();
-                self.channels[n].submit(&mut chip, &entries);
-                self.renderer.work.busy(began.elapsed());
-                let value = &mut self.syncpoints[point as usize];
-                *value = value.wrapping_add(add).wrapping_add(if flags & 2 != 0 { 2 } else { 0 });
+                self.stopped_at.get_or_insert_with(Instant::now);
+                self.queue.push_back((n, add, time));
+                self.accepted += 1;
+                self.ticket = Some(self.accepted);
                 put(data, 16, point);
-                put(data, 20, *value);
+                put(data, 20, self.syncpoints[point as usize].wrapping_add(add));
             }
             _ => return None,
         }
         Some(OK)
+    }
+
+    /// Het nummer van de opdracht die net gegeven is; geeft het één keer.
+    pub fn ticket(&mut self) -> Option<u64> {
+        self.ticket.take()
+    }
+    pub fn is_busy(&self) -> bool {
+        !self.queue.is_empty()
+    }
+    pub fn is_done(&self, ticket: u64) -> bool {
+        self.done >= ticket
+    }
+
+    /// Werkt ongeveer zo lang aan de oudste opdracht, zodat geluid en andere threads ertussen kunnen.
+    pub fn step(&mut self, mem: &mut Memory, slice: Duration) {
+        self.advance(mem, Some(Instant::now() + slice));
+    }
+
+    /// Maakt alles af wat er nog ligt.
+    fn finish(&mut self, mem: &mut Memory) {
+        while !self.queue.is_empty() {
+            self.advance(mem, None);
+        }
+    }
+
+    fn advance(&mut self, mem: &mut Memory, until: Option<Instant>) {
+        let Some((n, add, time)) = self.queue.front().copied() else { return };
+        let began = Instant::now();
+        let mut chip = channel::Chip { mem, space: &self.space, renderer: &mut self.renderer, gaps: &mut self.gaps, time };
+        let ready = self.channels[n].step(&mut chip, until);
+        self.renderer.work.busy(began.elapsed());
+        if ready {
+            let value = &mut self.syncpoints[self.channels[n].syncpoint as usize];
+            *value = value.wrapping_add(add);
+            self.queue.pop_front();
+            self.done += 1;
+            if let Some(since) = self.stopped_at.take_if(|_| self.queue.is_empty()) {
+                self.stopped += since.elapsed();
+            }
+        }
     }
 
     /// Met `look` kijken we ook wat er in de tekendoelen staat. Dat kost even tijd.
@@ -363,7 +464,9 @@ impl Gpu {
         const SAMPLE: u64 = 1 << 20;
         let waited = self.renderer.waited();
         let converted = self.renderer.converted();
-        self.renderer.work.speed(waited, converted, out);
+        let prepared = self.renderer.prepared();
+        self.renderer.work.speed(waited, converted, prepared, out);
+        self.video.report(out);
         let places = if look { self.renderer.work.places() } else { Vec::new() };
         let filled: Vec<_> = places
             .into_iter()
@@ -379,7 +482,18 @@ impl Gpu {
 
     /// Het programma biedt een beeld aan: zet het werk ervoor aan het begin van de rij bij de videokaart.
     pub fn present(&mut self, mem: &mut Memory, addr: u64) {
+        self.finish(mem);
         self.renderer.present(mem, addr);
+    }
+
+    /// Nooit laten stilvallen voor een nieuw tekenprogramma; zie `pipelines.rs`.
+    pub fn hasty(&mut self) {
+        self.renderer.work.hasty = true;
+    }
+
+    /// Of het beeld op dit adres klaar is om te tonen.
+    pub fn finished(&self, addr: u64) -> bool {
+        self.renderer.finished(addr)
     }
 
     /// Het beeld zoals de videokaart het tekende (breedte, hoogte, beeldpunten), als het daar vandaan komt.
@@ -451,6 +565,42 @@ fn buffers(maps: &mut Vec<Option<Map>>, request: u32, data: &mut [u8]) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hoe lang het werk ook duurt, op de klok van de chip kost het niets.
+    #[test]
+    fn the_clock_stands_still_while_working() {
+        let (mut gpu, mut mem) = (Gpu::default(), Memory::default());
+        let fd = gpu.open("/dev/nvhost-gpu").unwrap();
+        let before = gpu.ticks();
+        assert_eq!(gpu.ioctl(&mut mem, &mut Vec::new(), fd, 0x4808, &mut [0; 24], &[]), OK);
+        let begin = gpu.ticks();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(gpu.ticks(), begin);
+        gpu.finish(&mut mem);
+        // 50 ms zou ruim 30 miljoen tikken zijn.
+        assert!(gpu.ticks() - before < 15_000_000);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(gpu.ticks() - before > 15_000_000);
+    }
+
+    /// Geheugen weghalen wacht op lopend werk, en na dat wachten niet nog eens.
+    #[test]
+    fn only_the_asker_waits() {
+        let (mut gpu, mut mem) = (Gpu::default(), Memory::default());
+        let (chip, space) = (gpu.open("/dev/nvhost-gpu").unwrap(), gpu.open("/dev/nvhost-as-gpu").unwrap());
+        assert_eq!(gpu.postpone(space, 0x4105, &[0; 8]), None);
+        assert_eq!(gpu.ioctl(&mut mem, &mut Vec::new(), chip, 0x4808, &mut [0; 24], &[]), OK);
+        let ticket = gpu.postpone(space, 0x4105, &[0; 8]);
+        assert!(ticket.is_some_and(|t| !gpu.is_done(t)));
+        // Iets erbij zetten op een vrije plek hoeft niet te wachten.
+        assert_eq!(gpu.postpone(space, 0x4106, &[0; 40]), None);
+        gpu.excuse(true);
+        assert_eq!(gpu.postpone(space, 0x4105, &[0; 8]), None);
+        assert_eq!(gpu.ioctl(&mut mem, &mut Vec::new(), space, 0x4105, &mut [0; 8], &[]), OK);
+        assert!(gpu.is_busy());
+        gpu.finish(&mut mem);
+        assert!(gpu.is_done(ticket.unwrap()));
+    }
 
     #[test]
     fn addresses_follow_the_maps() {

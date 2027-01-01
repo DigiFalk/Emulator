@@ -33,6 +33,10 @@ struct Speed {
 
 #[derive(Default)]
 pub struct Work {
+    /// Liever een voorwerp dat iets later verschijnt dan een spel dat stilvalt.
+    pub hasty: bool,
+    /// Tekenopdrachten die daarom zijn overgeslagen.
+    pub skipped: u32,
     pub card: String,
     total: [u64; 4],
     now: Picture,
@@ -84,7 +88,7 @@ impl Work {
     }
 
     /// Snelheid sinds het vorige verslag; daarna begint het tellen opnieuw.
-    pub fn speed(&mut self, waited: Duration, converted: u32, out: &mut String) {
+    pub fn speed(&mut self, waited: Duration, converted: u32, prepared: [(u32, Duration); 2], out: &mut String) {
         let now = Instant::now();
         let old = std::mem::take(&mut self.speed);
         (self.speed.since, self.speed.last) = (Some(now), old.last);
@@ -93,13 +97,18 @@ impl Work {
         let share = |d: Duration| d.as_secs_f64() * 100.0 / secs;
         let _ = writeln!(
             out,
-            "Laatste {secs:.1} s: {:.1} beelden/s, langste beeld {} ms, videochip {:.0}% van de tijd (wachten op de videokaart {:.0}%), {} tekenprogramma's gemaakt in {} ms, {converted} beelden omgezet",
+            "Laatste {secs:.1} s: {:.1} beelden/s, langste beeld {} ms, videochip {:.0}% van de tijd (wachten op de videokaart {:.0}%), {} tekenprogramma's gemaakt in {} ms, {converted} beelden omgezet, {} plaatjes geladen in {} ms, {} shaders vertaald in {} ms, {} tekenopdrachten uitgesteld",
             f64::from(old.pictures) / secs,
             old.worst.as_millis(),
             share(old.busy),
             share(waited),
             old.built.0,
-            old.built.1.as_millis()
+            old.built.1.as_millis(),
+            prepared[0].0,
+            prepared[0].1.as_millis(),
+            prepared[1].0,
+            prepared[1].1.as_millis(),
+            std::mem::take(&mut self.skipped)
         );
     }
 

@@ -67,6 +67,8 @@ pub struct Display {
     pub frames: u64,
     /// Gekozen beeld dat nog niet is doorgegeven.
     fresh: Option<usize>,
+    /// Gekozen om te tonen, maar misschien nog niet af bij de videokaart.
+    coming: Option<Slot>,
     /// Net aangeboden beeld waar de videochip nog niets van weet.
     offer: Option<u64>,
     /// Het laatst getoonde beeld was helemaal zwart.
@@ -102,6 +104,7 @@ impl Default for Display {
             vsync: Event::new(false),
             frames: 0,
             fresh: None,
+            coming: None,
             offer: None,
             black: false,
             shown: 0,
@@ -254,14 +257,32 @@ impl Display {
         } else if let Some(next) = self.queue.pop_front() {
             self.show(next);
         }
-        if due == 0 {
-            return None;
+        // Is het vorige beeld nog onderweg, dan gaat dat voor; het nieuwe komt de volgende keer.
+        if due == 0 || self.coming.is_some() {
+            let frame = self.arrived(mem, gpu);
+            self.missed += if frame.is_none() { due } else { 0 };
+            return frame;
         }
         let slot = self.fresh.take().map(|s| self.slots[s]).filter(|s| s.state == State::Shown);
         if self.shown > 0 {
             self.missed += due - slot.is_some() as u64;
         }
-        let slot = slot?;
+        self.coming = Some(slot?);
+        self.arrived(mem, gpu)
+    }
+
+    /// Of er een beeld onderweg is.
+    pub fn waiting(&self) -> bool {
+        self.coming.is_some()
+    }
+
+    /// Het beeld dat getoond moet worden, zodra de videokaart het af heeft. Erop wachten zou alles ophouden.
+    pub fn arrived(&mut self, mem: &mut Memory, gpu: &mut Gpu) -> Option<Result<Frame, String>> {
+        let slot = self.coming.as_ref()?;
+        if self.address(&slot.buffer).is_some_and(|addr| !gpu.finished(addr)) {
+            return None;
+        }
+        let slot = self.coming.take()?;
         self.shown += 1;
         let frame = self.pixels(&slot, mem, gpu);
         self.black = frame.as_ref().is_ok_and(|f| f.pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
