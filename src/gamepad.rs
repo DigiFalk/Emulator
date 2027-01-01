@@ -23,6 +23,7 @@ pub enum Action {
     SwitchEngine,
     Menu,
     Settings,
+    Search,
     /// De knop waar het instellingenscherm om vroeg; hoort bij `Shared::active`.
     Captured(u32),
 }
@@ -214,6 +215,7 @@ fn map(button: Button) -> Option<Action> {
         Button::DPadRight => Action::Right,
         Button::LeftTrigger => Action::PrevSystem,
         Button::RightTrigger => Action::NextSystem,
+        Button::LeftTrigger2 => Action::Search,
         Button::South => Action::Accept,
         Button::East => Action::Back,
         Button::North => Action::Rescan,

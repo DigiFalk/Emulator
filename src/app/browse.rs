@@ -1,4 +1,4 @@
-//! Het overzicht van alle games: rijen met tegels, met een filter per platform.
+//! Het overzicht van alle games: rijen met tegels, met een filter per platform en een zoekbalk.
 
 use super::look::DARK;
 use super::{title_font, App};
@@ -15,6 +15,8 @@ const COVER: egui::Vec2 = egui::Vec2::new(156.0, 208.0);
 const TILE: egui::Vec2 = egui::Vec2::new(156.0, 236.0);
 const GAP: f32 = 14.0;
 const MAX_RECENT: usize = 12;
+/// Breedte van de zoekbalk.
+const SEARCH: f32 = 250.0;
 
 /// Plek van een game: console en nummer in de lijst van die console.
 pub(super) type Spot = (usize, usize);
@@ -38,6 +40,37 @@ pub struct Browse {
     pub(super) glide: f32,
     /// Hoeveel tegels er naast elkaar passen; volgt de breedte van het venster.
     columns: usize,
+    /// Wat er in de zoekbalk staat; leeg toont alles.
+    search: String,
+    /// Gekozen letter, als de letterbalk voor controller en aanraking open is.
+    letter: Option<usize>,
+}
+
+/// De letterbalk; `<` haalt de laatste letter weg en `_` is een spatie.
+const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_<";
+const LETTERS_PER_ROW: usize = 19;
+
+fn letter(n: usize) -> char {
+    LETTERS.chars().nth(n).unwrap_or('<')
+}
+
+/// Kleine letters zonder accenten, zodat "pokemon" ook Pokémon vindt.
+fn plain(text: &str) -> String {
+    let fold = |c: char| match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'ē' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ō' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'ū' => 'u',
+        'ç' => 'c',
+        'ñ' => 'n',
+        c => c,
+    };
+    text.trim_start().to_lowercase().chars().map(fold).collect()
+}
+
+fn starts_with(name: &str, search: &str) -> bool {
+    plain(name).starts_with(&plain(search))
 }
 
 impl App {
@@ -54,7 +87,26 @@ impl App {
         (0..SYSTEMS.len()).filter(|i| !self.games_of(*i).is_empty()).collect()
     }
 
+    /// Alle games die met de zoektekst beginnen, op naam, in het gekozen platform of in alles.
+    fn hits(&self) -> Vec<Spot> {
+        let systems = self.browse.filter.map_or_else(|| self.platforms(), |s| vec![s]);
+        let mut hits: Vec<(String, Spot)> = Vec::new();
+        for s in systems {
+            let games = self.games_of(s).iter().enumerate();
+            hits.extend(games.filter(|(_, g)| starts_with(&g.name, &self.browse.search)).map(|(i, g)| (plain(&g.name), (s, i))));
+        }
+        hits.sort();
+        hits.into_iter().map(|(_, spot)| spot).collect()
+    }
+
     fn lines(&self) -> Vec<Line> {
+        if !self.browse.search.is_empty() {
+            let (hits, mixed) = (self.hits(), self.browse.filter.is_none());
+            let title = format!("Begint met \u{201c}{}\u{201d}  ·  {}", self.browse.search, hits.len());
+            let size = if self.config.carousel { hits.len() } else { self.browse.columns };
+            let rows = hits.chunks(size.max(1)).enumerate();
+            return rows.map(|(i, games)| Line { title: (i == 0).then(|| title.clone()), games: games.to_vec(), mixed }).collect();
+        }
         if let Some(system) = self.browse.filter {
             let all: Vec<Spot> = (0..self.games_of(system).len()).map(|g| (system, g)).collect();
             if self.config.carousel {
@@ -123,7 +175,86 @@ impl App {
         self.select_path(chosen);
     }
 
+    pub(super) fn search(&mut self, text: String) {
+        if text != self.browse.search {
+            (self.browse.search, self.browse.line, self.browse.column, self.browse.glide) = (text, 0, 0, 0.0);
+            self.scroll_to_selection = true;
+        }
+    }
+
+    fn add_letter(&mut self, c: char) {
+        let mut text = self.browse.search.clone();
+        match c {
+            '<' => _ = text.pop(),
+            '_' | ' ' if text.is_empty() => {}
+            '_' => text.push(' '),
+            c if text.chars().count() < 40 => text.extend(c.to_lowercase()),
+            _ => {}
+        }
+        self.search(text);
+    }
+
+    pub(super) fn open_letters(&mut self) {
+        self.browse.letter = Some(0);
+    }
+
+    /// Bediening van de letterbalk. Geeft aan of de knop daarvoor was.
+    pub(super) fn act_letters(&mut self, action: Action) -> bool {
+        let Some(now) = self.browse.letter else { return false };
+        let (row, column) = (now / LETTERS_PER_ROW, now % LETTERS_PER_ROW);
+        let place = match action {
+            Action::Left => row * LETTERS_PER_ROW + (column + LETTERS_PER_ROW - 1) % LETTERS_PER_ROW,
+            Action::Right => row * LETTERS_PER_ROW + (column + 1) % LETTERS_PER_ROW,
+            Action::Up => column,
+            Action::Down if row == 0 => column + LETTERS_PER_ROW,
+            Action::Accept => {
+                self.add_letter(letter(now));
+                now
+            }
+            Action::Back if !self.browse.search.is_empty() => {
+                self.add_letter('<');
+                now
+            }
+            Action::Down | Action::Back | Action::Search => {
+                self.browse.letter = None;
+                return true;
+            }
+            _ => return false,
+        };
+        self.browse.letter = Some(place.min(LETTERS.len() - 1));
+        true
+    }
+
+    /// Typen in het overzicht is zoeken. Geeft aan of de toetsen daarmee verbruikt zijn.
+    pub(super) fn type_search(&mut self, ctx: &egui::Context) -> bool {
+        if !self.browsing() {
+            return false;
+        }
+        let (typed, erase, clear) = ctx.input(|i| {
+            let typed: String = i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+            (typed, i.key_pressed(egui::Key::Backspace), i.key_pressed(egui::Key::Escape))
+        });
+        let open = !self.browse.search.is_empty() || self.browse.letter.is_some();
+        if !typed.is_empty() {
+            self.browse.letter = None;
+            typed.chars().filter(|c| !c.is_control() && !matches!(c, '<' | '_')).for_each(|c| self.add_letter(c));
+        } else if erase && open {
+            self.add_letter('<');
+        } else if clear && open {
+            self.browse.letter = None;
+            self.search(String::new());
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub(super) fn act_browse(&mut self, action: Action) {
+        match action {
+            Action::PrevSystem => return self.step_filter(-1),
+            Action::NextSystem => return self.step_filter(1),
+            _ => {}
+        }
         let sizes: Vec<usize> = self.lines().iter().map(|l| l.games.len()).collect();
         if sizes.is_empty() {
             return;
@@ -136,8 +267,6 @@ impl App {
             Action::Down => b.line = (b.line + 1).min(sizes.len() - 1),
             Action::Left => b.column = b.column.saturating_sub(1),
             Action::Right => b.column += 1,
-            Action::PrevSystem => self.step_filter(-1),
-            Action::NextSystem => self.step_filter(1),
             _ => return,
         }
         self.browse.column = self.browse.column.min(sizes.get(self.browse.line).map_or(0, |n| n - 1));
@@ -149,6 +278,17 @@ impl App {
         self.filter_bar(ui);
         if self.shelves.values().all(|s| s.games.is_empty()) {
             self.empty_view(ui);
+            return;
+        }
+        self.letter_bar(ui);
+        if self.lines().is_empty() {
+            let look = self.look;
+            ui.add_space(ui.available_height() * 0.25);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(format!("Geen game begint met \u{201c}{}\u{201d}", self.browse.search)).size(24.0).strong());
+                let place = self.browse.filter.map_or("alle platformen", |s| SYSTEMS[s].name);
+                ui.label(RichText::new(format!("Gezocht in {place}")).color(look.muted));
+            });
             return;
         }
         self.details(ui);
@@ -285,11 +425,17 @@ impl App {
     fn filter_bar(&mut self, ui: &mut egui::Ui) {
         let look = self.look;
         let mut choice = None;
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+        let (left, right) = bar.split_left_right_at_x(bar.right() - SEARCH);
+        self.search_box(ui, right);
+        let left = left.with_max_x(left.right() - 14.0);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(left));
+        ui.set_clip_rect(left.intersect(ui.clip_rect()));
         egui::ScrollArea::horizontal()
             .id_salt("filter")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .auto_shrink([false, true])
-            .show(ui, |ui| {
+            .show(&mut ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(egui::Image::new(&self.decor.grail).fit_to_exact_size(vec2(36.0, 36.0)));
                     ui.label(RichText::new(crate::NAME).font(title_font(25.0)).color(look.title));
@@ -310,6 +456,68 @@ impl App {
             });
         if let Some(filter) = choice {
             self.set_filter(filter);
+        }
+    }
+
+    fn search_box(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let look = self.look;
+        let area = Rect::from_center_size(area.center(), vec2(area.width(), 38.0));
+        let response = ui.interact(area, ui.scope_id().with("zoekbalk"), Sense::click()).on_hover_cursor(egui::CursorIcon::Text);
+        let painter = ui.painter().with_clip_rect(area);
+        let on = !self.browse.search.is_empty() || self.browse.letter.is_some();
+        painter.rect_filled(area, CornerRadius::same(19), look.card);
+        // Vergrootglas
+        let (glass, line) = (area.left_center() + vec2(20.0, -2.0), Stroke::new(2.0, if on { look.gold } else { look.muted }));
+        painter.circle_stroke(glass, 6.0, line);
+        painter.line_segment([glass + vec2(4.5, 4.5), glass + vec2(9.5, 9.5)], line);
+        let (text, color) = if on { (self.browse.search.as_str(), look.text) } else { ("Typ een letter", look.muted) };
+        let text = painter.text(area.left_center() + vec2(38.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(17.0), color);
+        if on {
+            let at = text.right() + 2.0;
+            painter.line_segment([pos2(at, area.center().y - 9.0), pos2(at, area.center().y + 9.0)], Stroke::new(1.5, look.gold));
+            let cross = area.right_center() - vec2(20.0, 0.0);
+            let button = ui.interact(Rect::from_center_size(cross, vec2(36.0, 38.0)), ui.scope_id().with("zoekbalk leeg"), Sense::click());
+            for way in [1.0, -1.0] {
+                painter.line_segment([cross - vec2(5.0, 5.0 * way), cross + vec2(5.0, 5.0 * way)], Stroke::new(2.0, look.muted));
+            }
+            if button.clicked() {
+                self.browse.letter = None;
+                self.search(String::new());
+                return;
+            }
+        }
+        if response.clicked() {
+            self.browse.letter = if self.browse.letter.is_some() { None } else { Some(0) };
+        }
+    }
+
+    /// Twee rijen letters, voor wie geen toetsenbord heeft.
+    fn letter_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(now) = self.browse.letter else { return };
+        let look = self.look;
+        ui.add_space(8.0);
+        let gap = 5.0;
+        let size = vec2(((ui.available_width() + gap) / LETTERS_PER_ROW as f32 - gap).min(64.0), 40.0);
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y * 2.0 + gap), Sense::hover());
+        let left = area.center().x - ((size.x + gap) * LETTERS_PER_ROW as f32 - gap) / 2.0;
+        for n in 0..LETTERS.len() {
+            let (row, column) = (n / LETTERS_PER_ROW, n % LETTERS_PER_ROW);
+            let key = Rect::from_min_size(pos2(left + column as f32 * (size.x + gap), area.top() + row as f32 * (size.y + gap)), size);
+            let response = ui.interact(key, ui.scope_id().with(("letter", n)), Sense::click());
+            let on = n == now;
+            let fill = if on { look.gold } else if response.hovered() { look.lift } else { look.card };
+            ui.painter().rect_filled(key, CornerRadius::same(8), fill);
+            let (text, small) = match letter(n) {
+                '<' => ("Wis".to_owned(), true),
+                '_' => ("Spatie".to_owned(), true),
+                c => (c.to_string(), false),
+            };
+            let font = FontId::proportional(if small { 13.0 } else { 19.0 });
+            ui.painter().text(key.center(), Align2::CENTER_CENTER, text, font, if on { look.on_gold } else { look.text });
+            if response.clicked() {
+                self.browse.letter = Some(n);
+                self.add_letter(letter(n));
+            }
         }
     }
 
@@ -366,5 +574,24 @@ impl App {
                 self.rescan(&ui.ctx().clone());
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_looks_at_the_beginning_of_the_name() {
+        assert!(starts_with("Mario Kart", "m") && starts_with("Mario Kart", "MARIO k"));
+        assert!(!starts_with("Super Mario Land", "m"));
+        assert!(starts_with("Pokémon Blue", "poke"));
+        assert!(starts_with("Tetris", ""));
+    }
+
+    #[test]
+    fn letter_bar_has_two_full_rows() {
+        assert_eq!(LETTERS.len(), LETTERS_PER_ROW * 2);
+        assert_eq!((letter(0), letter(19), letter(37)), ('A', 'T', '<'));
     }
 }

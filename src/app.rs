@@ -374,15 +374,24 @@ impl App {
             return self.act_settings(action, ctx);
         }
         match action {
+            _ if self.act_letters(action) => {}
             Action::Up | Action::Down | Action::Left | Action::Right | Action::PrevSystem | Action::NextSystem => self.act_browse(action),
             Action::Accept => self.launch(ctx),
             Action::Rescan => self.rescan(ctx),
             Action::SwitchEngine => self.switch_engine(),
             Action::Menu => self.confirm_quit = true,
             Action::Settings => self.open_settings(),
-            Action::Back | Action::Captured(_) => {}
+            Action::Search => self.open_letters(),
+            Action::Back => self.search(String::new()),
+            Action::Captured(_) => {}
         }
         self.scroll_to_selection = true;
+    }
+
+    /// Staat het overzicht open, zonder iets erbovenop?
+    fn browsing(&self) -> bool {
+        let busy = self.copying.is_some() || self.importing.is_some() || self.running.is_some() || self.session.is_some();
+        !busy && !self.confirm_quit && self.message.is_none() && self.settings.is_none() && self.ignore_until.is_none_or(|t| Instant::now() >= t)
     }
 
     fn close_session(&mut self) {
@@ -564,7 +573,7 @@ impl App {
     fn footer(&mut self, ui: &mut egui::Ui) {
         let look = self.look;
         ui.horizontal_centered(|ui| {
-            let list = [("A", "Spelen"), ("X", "Andere engine"), ("Y", "Vernieuwen"), ("LB/RB", "Platform"), ("Select", "Instellingen"), ("Start", "Afsluiten")];
+            let list = [("A", "Spelen"), ("LT", "Zoeken"), ("X", "Andere engine"), ("Y", "Vernieuwen"), ("LB/RB", "Platform"), ("Select", "Instellingen"), ("Start", "Afsluiten")];
             let settings = [("A", "Kiezen"), ("B", "Terug")];
             for (key, text) in if self.settings.is_some() { &settings[..] } else { &list[..] } {
                 ui.label(RichText::new(*key).strong().color(look.title));
@@ -669,7 +678,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(Key::F11) || i.modifiers.alt && i.key_pressed(Key::Enter)) {
             self.toggle_fullscreen(ctx);
         }
-        let taken = self.capture_key(ctx);
+        let taken = self.capture_key(ctx) || self.type_search(ctx);
         const KEYS: [(Key, Action); 12] = [
             (Key::F2, Action::Settings),
             (Key::ArrowUp, Action::Up),
@@ -681,7 +690,7 @@ impl eframe::App for App {
             (Key::Enter, Action::Accept),
             (Key::Backspace, Action::Back),
             (Key::F5, Action::Rescan),
-            (Key::E, Action::SwitchEngine),
+            (Key::F3, Action::SwitchEngine),
             (Key::Escape, Action::Menu),
         ];
         ctx.input(|i| actions.extend(KEYS.iter().filter(|_| !taken && !i.modifiers.alt).filter(|(k, _)| i.key_pressed(*k)).map(|(_, a)| *a)));

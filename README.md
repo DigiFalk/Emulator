@@ -138,8 +138,9 @@ de rechten liggen bij de uitgevers. Die diensten zien welke covers je ophaalt. U
 | D-pad / linkerstick | pijltjes | kiezen |
 | LB / RB | PageUp / PageDown | ander platform |
 | A | Enter | spelen |
-| B | Backspace | terug |
-| X | E | andere engine voor deze game |
+| B | Backspace | terug; bij zoeken de laatste letter wissen |
+| X | F3 | andere engine voor deze game |
+| LT | gewoon typen | zoeken: alleen games die met die letters beginnen |
 | Y | F5 | vernieuwen |
 | Select | F2 | instellingen |
 | Start | Escape | afsluiten |
