@@ -270,14 +270,14 @@ impl App {
             painter.rect_filled(tag, CornerRadius::same(6), Color32::from_black_alpha(190));
             painter.galley(tag.min + vec2(6.0, 3.0), badge, Color32::WHITE);
         }
-        if !chosen && !response.hovered() {
-            self.decor.gold.frame(&painter, picture, 10.0, 4.0, 0.0);
-        } else {
-            self.decor.gold.frame(&painter, picture, 10.0, 7.0, 0.1);
+        if chosen || response.hovered() {
+            // Een gouden balkje eronder wijst de keuze aan.
+            let bar = Rect::from_center_size(picture.center_bottom() + vec2(0.0, 5.0), vec2(COVER.x - 16.0, 4.0));
+            painter.rect_filled(bar, CornerRadius::same(2), if chosen { look.gold } else { look.lift });
         }
         let below = Rect::from_min_max(pos2(rect.left(), picture.bottom()), rect.max);
         let name = painter.with_clip_rect(below.intersect(ui.clip_rect()));
-        name.text(below.left_center(), Align2::LEFT_CENTER, &game.name, FontId::proportional(15.0), if chosen { look.text } else { look.muted });
+        name.text(below.left_center() + vec2(0.0, 4.0), Align2::LEFT_CENTER, &game.name, FontId::proportional(15.0), if chosen { look.text } else { look.muted });
         response.clicked()
     }
 
@@ -297,8 +297,7 @@ impl App {
                         let on = filter == self.browse.filter;
                         let name = filter.map_or("Alles", |s| SYSTEMS[s].name);
                         let text = RichText::new(name).color(if on { look.on_gold } else { look.text });
-                        let button = ui.add(egui::Button::new(text).fill(if on { look.gold } else { look.card }).stroke(Stroke::NONE).corner_radius(18));
-                        self.decor.gold.around(ui, &button, 18.0);
+                        let button = ui.add(egui::Button::new(text).fill(if on { look.gold } else { look.card }).corner_radius(18));
                         if on && self.scroll_to_selection {
                             button.scroll_to_me(None);
                         }
@@ -358,7 +357,7 @@ impl App {
             ui.label(self.config.games_dir().display().to_string());
             ui.label(RichText::new("Een andere schijf, netwerkmap of cloudmap voeg je toe bij Instellingen.").color(look.muted));
             ui.add_space(10.0);
-            if self.decor.gold.button(ui, "Vernieuwen").clicked() {
+            if ui.button("Vernieuwen").clicked() {
                 self.rescan(&ui.ctx().clone());
             }
         });

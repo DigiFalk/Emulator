@@ -1,6 +1,5 @@
 mod browse;
 mod carousel;
-mod gold;
 mod look;
 mod settings;
 
@@ -83,6 +82,12 @@ pub struct App {
     ignore_until: Option<Instant>,
     controllers: Arc<gamepad::Shared>,
     pad: Receiver<Action>,
+}
+
+/// Venstertje midden in beeld; de rest wordt donkerder.
+fn dialog(ctx: &egui::Context, name: &'static str, look: &Look, add: impl FnOnce(&mut egui::Ui)) {
+    let frame = egui::Frame::new().fill(look.bg).corner_radius(14).inner_margin(24);
+    egui::Modal::new(egui::Id::unique(name)).frame(frame).show(ctx, add);
 }
 
 impl App {
@@ -384,7 +389,6 @@ impl App {
     }
 
     fn session_text(&mut self, ui: &mut egui::Ui) {
-        let gold = self.decor.gold;
         // Om een spel heen is het altijd zwart.
         let look = &DARK;
         *ui.visuals_mut() = look.visuals();
@@ -392,7 +396,7 @@ impl App {
         ui.label(RichText::new(&own.name).size(26.0).strong());
         ui.label(RichText::new(&own.status).color(if own.session.is_some() { look.muted } else { look.warn }));
         ui.add_space(10.0);
-        let close = gold.button(ui, if own.session.is_some() { "Stoppen (Select + Start)" } else { "Terug (B)" }).clicked();
+        let close = ui.button(if own.session.is_some() { "Stoppen (Select + Start)" } else { "Terug (B)" }).clicked();
         ui.add_space(10.0);
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             ui.label(RichText::new(&own.text).monospace().size(16.0));
@@ -435,7 +439,6 @@ impl App {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
-        let gold = self.decor.gold;
         let look = self.look;
         ui.horizontal_centered(|ui| {
             let list = [("A", "Spelen"), ("X", "Andere engine"), ("Y", "Vernieuwen"), ("LB/RB", "Platform"), ("Select", "Instellingen"), ("Start", "Afsluiten")];
@@ -446,14 +449,14 @@ impl App {
                 ui.add_space(12.0);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if gold.button(ui, "Afsluiten").clicked() {
+                if ui.button("Afsluiten").clicked() {
                     self.confirm_quit = true;
                 }
-                if gold.button(ui, "Instellingen").clicked() {
+                if ui.button("Instellingen").clicked() {
                     self.open_settings();
                 }
                 let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                if gold.button(ui, if full { "Venster" } else { "Volledig scherm" }).clicked() {
+                if ui.button(if full { "Venster" } else { "Volledig scherm" }).clicked() {
                     self.toggle_fullscreen(&ui.ctx().clone());
                 }
                 if self.scan.is_some() {
@@ -464,53 +467,52 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let gold = self.decor.gold;
         let look = self.look;
         if let Some(import) = &self.importing {
             let (done, total) = (import.done.load(Ordering::Relaxed) as f32, import.total.load(Ordering::Relaxed) as f32);
-            gold.dialog(ctx, "import", look.bg, |ui| {
+            dialog(ctx, "import", look, |ui| {
                 ui.set_width(480.0);
                 ui.label(RichText::new("Firmware wordt toegevoegd en gecontroleerd").size(20.0));
                 ui.add_space(8.0);
                 ui.add(egui::ProgressBar::new(done / total.max(1.0)));
                 ui.add_space(8.0);
-                if gold.button(ui, "Stoppen (B)").clicked() {
+                if ui.button("Stoppen (B)").clicked() {
                     import.stop.store(true, Ordering::Relaxed);
                 }
             });
         } else if let Some(Copying { game, copy, .. }) = &self.copying {
             let (done, total) = (copy.done.load(Ordering::Relaxed) as f64, copy.total.load(Ordering::Relaxed) as f64);
             const GB: f64 = 1e9;
-            gold.dialog(ctx, "copy", look.bg, |ui| {
+            dialog(ctx, "copy", look, |ui| {
                 ui.set_width(480.0);
                 ui.label(RichText::new(format!("{} wordt klaargezet", game.name)).size(20.0));
                 ui.label(RichText::new("Dat hoeft alleen de eerste keer; daarna start hij meteen.").color(look.muted));
                 ui.add_space(8.0);
                 ui.add(egui::ProgressBar::new((done / total.max(1.0)) as f32).text(format!("{:.2} van {:.2} GB", done / GB, total / GB)));
                 ui.add_space(8.0);
-                if gold.button(ui, "Stoppen (B)").clicked() {
+                if ui.button("Stoppen (B)").clicked() {
                     copy.stop.store(true, Ordering::Relaxed);
                 }
             });
         } else if self.confirm_quit {
-            gold.dialog(ctx, "quit", look.bg, |ui| {
+            dialog(ctx, "quit", look, |ui| {
                 ui.label(RichText::new("Programma afsluiten?").size(20.0));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if gold.button(ui, "Afsluiten (A)").clicked() {
+                    if ui.button("Afsluiten (A)").clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if gold.button(ui, "Terug (B)").clicked() {
+                    if ui.button("Terug (B)").clicked() {
                         self.confirm_quit = false;
                     }
                 });
             });
         } else if let Some(text) = self.message.clone() {
-            gold.dialog(ctx, "message", look.bg, |ui| {
+            dialog(ctx, "message", look, |ui| {
                 ui.set_max_width(520.0);
                 ui.label(text);
                 ui.add_space(10.0);
-                if gold.button(ui, "Oké (A)").clicked() {
+                if ui.button("Oké (A)").clicked() {
                     self.message = None;
                 }
             });
@@ -575,15 +577,11 @@ impl eframe::App for App {
         }
         self.decor.paint(ui, look);
         let side = egui::Frame::new().fill(look.side).inner_margin(egui::Margin { left: 24, right: 24, top: 10, bottom: 14 });
-        let footer = egui::Panel::bottom("footer").exact_size(70.0).show_separator_line(false).frame(side).show(ui, |ui| self.footer(ui));
+        egui::Panel::bottom("footer").exact_size(70.0).show_separator_line(false).frame(side).show(ui, |ui| self.footer(ui));
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(24)).show(ui, |ui| match self.settings {
             Some(_) => self.settings_view(ui),
             None => self.browse_view(ui),
         });
-        let (gold, full) = (self.decor.gold, ui.ctx().content_rect());
-        let top = footer.response.rect.top();
-        gold.bar(ui.painter(), egui::Rect::from_x_y_ranges(full.x_range(), top - 3.0..=top + 3.0));
-        gold.window(ui.painter(), full);
         self.dialogs(&ui.ctx().clone());
     }
 }

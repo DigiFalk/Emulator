@@ -1,6 +1,5 @@
 //! De uitstraling: wit marmer met goud, of zwart marmer met goud.
 
-use super::gold::Gold;
 use eframe::egui::{self, pos2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect, Stroke, TextureHandle, TextureOptions};
 use std::sync::Arc;
 
@@ -12,12 +11,12 @@ pub struct Look {
     pub text: Color32,
     pub muted: Color32,
     pub warn: Color32,
-    /// Goud voor vlakken en randen; `title` is goud dat ook als tekst leesbaar is.
+    /// Goud voor vlakken; `title` is goud dat ook als tekst leesbaar is.
     pub gold: Color32,
     pub title: Color32,
     pub on_gold: Color32,
-    /// Fijne gouden lijn om kaarten en knoppen.
-    pub line: Color32,
+    /// Knop of rij onder de muis, of gekozen.
+    pub lift: Color32,
     vein: [f32; 3],
 }
 
@@ -25,14 +24,14 @@ pub static LIGHT: Look = Look {
     dark: false,
     bg: Color32::from_rgb(247, 245, 241),
     side: Color32::from_rgba_premultiplied(226, 224, 219, 226),
-    card: Color32::from_rgba_premultiplied(216, 215, 212, 216),
+    card: Color32::from_rgb(232, 227, 217),
     text: Color32::from_rgb(38, 33, 26),
     muted: Color32::from_rgb(98, 89, 76),
     warn: Color32::from_rgb(168, 58, 20),
     gold: Color32::from_rgb(201, 160, 72),
     title: Color32::from_rgb(138, 98, 22),
     on_gold: Color32::from_rgb(30, 22, 8),
-    line: Color32::from_rgb(217, 194, 146),
+    lift: Color32::from_rgb(226, 207, 165),
     vein: [214.0, 211.0, 207.0],
 };
 
@@ -40,14 +39,14 @@ pub static DARK: Look = Look {
     dark: true,
     bg: Color32::from_rgb(14, 13, 15),
     side: Color32::from_rgba_premultiplied(15, 14, 15, 224),
-    card: Color32::from_rgba_premultiplied(25, 23, 23, 220),
+    card: Color32::from_rgb(33, 31, 32),
     text: Color32::from_rgb(244, 238, 226),
     muted: Color32::from_rgb(180, 170, 152),
     warn: Color32::from_rgb(255, 158, 102),
     gold: Color32::from_rgb(212, 170, 82),
     title: Color32::from_rgb(232, 196, 116),
     on_gold: Color32::from_rgb(26, 19, 6),
-    line: Color32::from_rgb(92, 74, 40),
+    lift: Color32::from_rgb(74, 61, 36),
     vein: [44.0, 42.0, 42.0],
 };
 
@@ -60,16 +59,16 @@ impl Look {
         let mut v = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         v.panel_fill = self.bg;
         v.window_fill = self.bg;
-        v.window_stroke = Stroke::new(1.5, self.gold);
+        v.window_stroke = Stroke::NONE;
         v.override_text_color = Some(self.text);
-        v.extreme_bg_color = self.line;
+        v.extreme_bg_color = self.card;
         v.selection.bg_fill = self.gold;
         v.selection.stroke = Stroke::new(1.0, self.on_gold);
         let w = &mut v.widgets;
-        for (state, edge) in [(&mut w.inactive, self.line), (&mut w.hovered, self.gold), (&mut w.active, self.gold), (&mut w.open, self.gold)] {
-            state.weak_bg_fill = self.card;
-            state.bg_fill = self.card;
-            state.bg_stroke = Stroke::new(1.0, edge);
+        for (state, fill) in [(&mut w.inactive, self.card), (&mut w.hovered, self.lift), (&mut w.active, self.lift), (&mut w.open, self.lift)] {
+            state.weak_bg_fill = fill;
+            state.bg_fill = fill;
+            state.bg_stroke = Stroke::NONE;
             state.corner_radius = CornerRadius::same(8);
         }
         v
@@ -116,7 +115,7 @@ fn hash(x: i32, y: i32, seed: u32) -> f32 {
 }
 
 /// Vloeiende ruis van 0 tot 1, in lagen van grof naar fijn.
-pub fn layers(mut x: f32, mut y: f32, count: u32, seed: u32) -> f32 {
+fn layers(mut x: f32, mut y: f32, count: u32, seed: u32) -> f32 {
     let (mut sum, mut total, mut weight) = (0.0, 0.0, 1.0);
     for i in 0..count {
         let (x0, y0) = (x.floor(), y.floor());
@@ -140,8 +139,6 @@ pub fn title_font(size: f32) -> FontId {
 pub struct Decor {
     marble: Option<(&'static str, TextureHandle)>,
     pub grail: TextureHandle,
-    pub gold: Gold,
-    _grain: TextureHandle,
 }
 
 impl Decor {
@@ -159,8 +156,7 @@ impl Decor {
         let size = [image.width() as usize, image.height() as usize];
         let smooth = TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR };
         let grail = ctx.load_texture("graal", ColorImage::from_rgba_unmultiplied(size, &image), smooth);
-        let (gold, _grain) = Gold::new(ctx);
-        Self { marble: None, grail, gold, _grain }
+        Self { marble: None, grail }
     }
 
     /// Vult het venster met marmer.

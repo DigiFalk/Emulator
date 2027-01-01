@@ -4,11 +4,10 @@
 //! vlak in smalle stroken, zodat de plaatjes niet vervormen.
 
 use super::browse::Spot;
-use super::gold::Gold;
 use super::{title_font, App};
 use crate::systems::SYSTEMS;
 use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Galley, Pos2, Rect, Sense, Shape, TextureId, Vec2};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Galley, Pos2, Rect, Sense, Shape, Stroke, TextureId, Vec2};
 use std::sync::Arc;
 
 /// Zoveel hoesjes aan elke kant van het gekozen spel.
@@ -136,7 +135,7 @@ fn case_size(cover: Option<Vec2>, framed: bool, height: f32) -> Vec2 {
     vec2(width, (width / ratio).min(height))
 }
 
-fn draw(painter: &egui::Painter, case: &Case, eye: Eye, art: &Art, gold: Gold, font: [usize; 2]) {
+fn draw(painter: &egui::Painter, case: &Case, eye: Eye, art: &Art, font: [usize; 2]) {
     let Art { light, shown, .. } = *art;
     let Vec2 { x: w, y: h } = case.size;
     let d = case.depth;
@@ -194,15 +193,16 @@ fn draw(painter: &egui::Painter, case: &Case, eye: Eye, art: &Art, gold: Gold, f
             let on_spine = |p: Vec2| case.point(eye, 0.0, h - margin - p.x, inset + p.y);
             add(text(&art.spine, font, on_spine, shade(Color32::WHITE, 0.9 * light).gamma_multiply(shown)));
         }
-        let rim = h.max(w) * 0.022;
+        // Een dun schaduwlijntje verbergt de kartels van schuine randen.
+        let soft = Stroke::new(1.0, Color32::from_black_alpha(110).gamma_multiply(shown));
+        painter.add(Shape::closed_line(case.front(eye).to_vec(), soft));
         for left in [true, false] {
             if case.side_visible(eye, left) {
                 let u = if left { 0.0 } else { w };
-                let side = |p: Vec2| case.point(eye, u, h - p.y, if left { d - p.x } else { p.x });
-                gold.face(painter, vec2(d, h), rim * 0.7, side, light * 0.75, shown);
+                let side = [(h, 0.0), (h, d), (0.0, d), (0.0, 0.0)].map(|(v, q)| case.point(eye, u, v, q));
+                painter.add(Shape::line(side.to_vec(), soft));
             }
         }
-        gold.face(painter, case.size, rim, on_front, light, shown);
     }
 }
 
@@ -263,7 +263,7 @@ impl App {
             let light = egui::lerp(1.0..=look.side_light(), offset.abs().min(1.0));
             let shown = ((SIDE - offset.abs()) / 2.5).clamp(0.0, 1.0);
             let art = Art { cover, framed, accent: Color32::from_rgb(r, g, b), name, spine, light, shown };
-            draw(&painter, &case, eye, &art, self.decor.gold, font);
+            draw(&painter, &case, eye, &art, font);
             if pointer.is_some_and(|p| Rect::from_points(&case.front(eye)).contains(p)) {
                 under = Some(i);
             }
