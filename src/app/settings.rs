@@ -377,7 +377,7 @@ impl App {
                 let text = self.device.summary(self.config.device.as_ref().filter(|_| self.measuring.is_none()));
                 if self.measuring.is_some() { format!("{text}\nEven meten hoe snel dit apparaat is…") } else { text }
             }
-            Page::Folders => "Eigen schijf, SD-kaart, netwerk of cloud. Kies een map om het kopiëren aan te passen.".into(),
+            Page::Folders => "Eigen schijf, SD-kaart, netwerk of cloud. Games op een snel netwerk speelt HRG rechtstreeks. Kies een map om dat aan te passen.".into(),
             Page::Switch => "Gebruik keys en firmware van je eigen Switch. Alles blijft op dit apparaat.\n\
                 Let op: onze kern kan je eigen spellen openen, maar de meeste zullen nog niet ver komen."
                 .into(),
@@ -441,7 +441,7 @@ impl App {
                     Row::Folder(f) => {
                         let folder = &self.config.folders[f];
                         let copy = match folder.copy_first {
-                            None => "eerst kopiëren: automatisch",
+                            None => "eerst kopiëren: alleen als het netwerk te traag is",
                             Some(true) => "eerst kopiëren: altijd",
                             Some(false) => "eerst kopiëren: nooit",
                         };

@@ -88,9 +88,16 @@ Emulator/
 
 Onder **Instellingen** voeg je meer mappen toe: een andere schijf, een netwerkschijf (ook
 `\\nas\games`) of de map van OneDrive, Google Drive, Dropbox en dergelijke. Zo'n map heeft submappen
-per console, of is zelf de map van één console. Games van het netwerk en uit de cloud worden bij de
-eerste start naar de eigen schijf gekopieerd, zodat het spel daar niet op hoeft te wachten. We bewaren
-50 GB aan kopieën (`cache_gb`); de langst niet gespeelde gaan het eerst weg. Inloggen bij een
+per console, of is zelf de map van één console.
+
+Staat een game op het netwerk, dan meet HRG bij het starten eerst een paar seconden de snelheid. Is die
+hoog genoeg voor de console (Switch: 25 MB per seconde), dan speelt hij rechtstreeks vanaf het netwerk.
+Is het te traag of valt het steeds stil, dan zegt hij waarom en kopieert hij de game eerst naar de eigen
+schijf. Kleine games, zoals die van de Game Boy, gaan bij het starten in één keer het geheugen in en
+spelen altijd rechtstreeks. Hapert het netwerk tijdens een Switch-spel, dan stopt het spel even en kies je:
+verder spelen of de game alsnog op de eigen schijf zetten. Bij losse engines kan HRG dat laatste niet zien.
+
+We bewaren 50 GB aan kopieën (`cache_gb`); de langst niet gespeelde gaan het eerst weg. Inloggen bij een
 clouddienst doet het programma niet zelf: de app van die dienst moet de map tonen.
 
 Alle games staan in één overzicht met tegels, met bovenaan een filter per platform. Het programma kiest

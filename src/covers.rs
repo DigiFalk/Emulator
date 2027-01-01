@@ -5,7 +5,7 @@ mod online;
 
 use crate::config::Config;
 use crate::firmware::Store;
-use crate::library::Game;
+use crate::library::{Game, Place};
 use crate::nx::nca;
 use crate::storage;
 use eframe::egui::{ColorImage, Context, TextureFilter, TextureHandle, TextureOptions};
@@ -107,7 +107,7 @@ impl Covers {
     pub fn get(&mut self, system: &'static str, game: &Game) -> Option<&TextureHandle> {
         if !self.loaded.contains_key(&game.path) {
             self.loaded.insert(game.path.clone(), Entry { texture: None, used: self.turn });
-            let _ = self.jobs.send(Job { system, path: game.path.clone(), remote: game.copy_first });
+            let _ = self.jobs.send(Job { system, path: game.path.clone(), remote: game.place != Place::Here });
         }
         let entry = self.loaded.get_mut(&game.path)?;
         entry.used = self.turn;

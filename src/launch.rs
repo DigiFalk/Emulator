@@ -1,7 +1,8 @@
 use crate::config::Config;
 use crate::engine::{self, Choice, Installed};
 use crate::firmware::Store;
-use crate::library::Game;
+use crate::library::{Game, Place};
+use crate::network::{Remote, Watch};
 use crate::nx::{self, Format, Frame, Machine, Pad};
 use crate::retro::{self, Keys, Sound};
 use crate::storage;
@@ -29,7 +30,7 @@ pub fn choose(config: &Config, system: &System, game: &Game, installed: &Install
 pub fn problem(config: &Config, system: &System, game: &Game, choice: Option<&Choice>, installed: &Installed) -> Option<String> {
     if own_core(system) {
         // Niet openen als dat eerst een download zou starten.
-        if game.copy_first || storage::online_only(&game.path) {
+        if game.place != Place::Here || storage::online_only(&game.path) {
             return None;
         }
         return if system.id == "switch" { check_switch(&game.path, &config.switch_store()).err() } else { None };
@@ -46,7 +47,11 @@ fn check_switch(path: &Path, store: &Store) -> Result<(), String> {
     fs::File::open(path)
         .and_then(|f| f.take(0x200).read_to_end(&mut head))
         .map_err(|e| format!("Bestand is niet leesbaar: {e}"))?;
-    match nx::identify(&head) {
+    check_head(&head, store)
+}
+
+fn check_head(head: &[u8], store: &Store) -> Result<(), String> {
+    match nx::identify(head) {
         Some(Format::Nro) => Ok(()),
         // Het hele spel nalopen kost te veel tijd voor in de lijst; dat gebeurt bij het starten.
         Some(Format::Nsp | Format::Xci) => match store.keys_file().is_file() {
@@ -71,6 +76,8 @@ pub struct Session {
     pub stop: Arc<AtomicBool>,
     /// Aan: het spel staat stil tot dit weer uit gaat.
     pub pause: Arc<AtomicBool>,
+    /// Alleen bij een spel dat tijdens het spelen van het netwerk leest.
+    pub watch: Option<Arc<Watch>>,
 }
 
 /// Meer wachtende beelden bewaren we niet; dan is het venster bijvoorbeeld verborgen.
@@ -121,15 +128,19 @@ impl<F: Fn()> nx::Host for Link<F> {
 }
 
 /// Zet een Switch-programma klaar: homebrew of een eigen spel.
-fn load_switch(path: &Path, config: &SwitchFiles) -> Result<Machine, String> {
-    let unreadable = |e: io::Error| format!("Bestand is niet leesbaar: {e}");
-    let mut head = Vec::new();
-    fs::File::open(path).and_then(|f| f.take(0x200).read_to_end(&mut head)).map_err(unreadable)?;
+fn load_switch(path: &Path, config: &SwitchFiles, network: Option<(Arc<Watch>, Arc<AtomicBool>)>) -> Result<Machine, String> {
+    let unreadable = |e: &dyn std::fmt::Display| format!("Bestand is niet leesbaar: {e}");
+    let file = match network {
+        Some((watch, stop)) => Arc::new(Remote::open(path, watch, stop).map_err(|e| unreadable(&e))?),
+        None => fs::File::open(path).and_then(nx::nca::from_file).map_err(|e| unreadable(&e))?,
+    };
+    let head = file.bytes(0, file.size().min(0x200)).map_err(|e| unreadable(&e))?;
+    check_head(&head, &config.store)?;
     if nx::identify(&head) == Some(Format::Nro) {
-        return Machine::load_nro(&fs::read(path).map_err(unreadable)?, config.sd.clone()).map_err(|e| e.to_string());
+        let program = file.bytes(0, file.size()).map_err(|e| unreadable(&e))?;
+        return Machine::load_nro(&program, config.sd.clone()).map_err(|e| e.to_string());
     }
     let keys = config.store.keys().map_err(|e| format!("Je keys zijn niet te gebruiken: {e}"))?;
-    let file = fs::File::open(path).and_then(nx::nca::from_file).map_err(unreadable)?;
     let game = nx::Game::open(file, &keys)?;
     Machine::load_game(game, config.sd.clone(), config.saves.clone()).map_err(|e| e.to_string())
 }
@@ -148,9 +159,9 @@ impl SwitchFiles {
     }
 }
 
-/// `fps` is het hoogste aantal beelden.
-pub fn start_own(path: &Path, files: SwitchFiles, fps: u32, wake: impl Fn() + Send + 'static) -> Result<Session, String> {
-    check_switch(path, &files.store)?;
+/// `fps` is het hoogste aantal beelden; bij `network` letten we op haperingen.
+pub fn start_own(path: &Path, files: SwitchFiles, network: bool, fps: u32, wake: impl Fn() + Send + 'static) -> Session {
+    let watch = network.then(Arc::<Watch>::default);
     let (path, name) = (path.to_path_buf(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
     // Begrensd, zodat een programma dat eindeloos schrijft het geheugen niet vult.
     let (tx, text) = sync_channel(256);
@@ -159,9 +170,10 @@ pub fn start_own(path: &Path, files: SwitchFiles, fps: u32, wake: impl Fn() + Se
     let pause = Arc::new(AtomicBool::new(false));
     let mut link = Link { pause: pause.clone(), drift: drift.clone(), text: tx, frames: Arc::clone(&frames), pad: Arc::clone(&pad), stop: stop.clone(), wake };
     let done = progress.clone();
+    let seen = watch.clone();
     let result = std::thread::spawn(move || {
         let stop = link.stop.clone();
-        let mut machine = load_switch(&path, &files)?;
+        let mut machine = load_switch(&path, &files, seen.map(|w| (w, stop.clone())))?;
         machine.limit_fps(fps);
         // Alles wat vooraf kan gebeurt hier, zodat het spel er straks niet op hoeft te wachten.
         let start = Instant::now();
@@ -177,7 +189,7 @@ pub fn start_own(path: &Path, files: SwitchFiles, fps: u32, wake: impl Fn() + Se
         let _ = write_report(&name, &machine, prepared, start.elapsed(), &result);
         result
     });
-    Ok(Session { text, frames, progress, drift, pad, result, stop, pause })
+    Session { text, frames, progress, drift, pad, result, stop, pause, watch }
 }
 
 /// Oude consoles lopen altijd op hun eigen tempo van 60 beelden per seconde.
@@ -238,7 +250,7 @@ pub fn start_retro(path: &Path, save: SaveFile, volume: u32, wake: impl Fn() + S
         let _ = report.write(&name, &result);
         result
     });
-    Session { text, frames, progress, drift, pad, result, stop, pause }
+    Session { text, frames, progress, drift, pad, result, stop, pause, watch: None }
 }
 
 /// Welke Switch-knoppen welke knop van een Game Boy indrukken. `L` en `R` heeft

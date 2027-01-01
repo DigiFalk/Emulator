@@ -12,7 +12,8 @@ use crate::firmware;
 use crate::engine::{self, Installed};
 use crate::gamepad::{self, Action};
 use crate::launch;
-use crate::library::{self, Game, Shelves};
+use crate::library::{self, Game, Place, Shelves};
+use crate::network::{self, Advice};
 use crate::nx::display::{HEIGHT, WIDTH};
 use crate::nx::input::button;
 use crate::pacer::Pacer;
@@ -56,6 +57,8 @@ struct Own {
     area: egui::Rect,
     /// Het knoppenoverzicht staat open en het spel wacht.
     help: bool,
+    /// Het netwerk hapert: wil de speler de game op zijn eigen schijf?
+    ask: bool,
     /// Na het overzicht krijgt het spel pas weer knoppen als alles is losgelaten.
     release: bool,
     /// Stond de knop voor het overzicht net ook al ingedrukt?
@@ -66,9 +69,23 @@ struct Own {
 
 impl Own {
     fn show_help(&mut self, on: bool) {
-        (self.help, self.release) = (on, true);
+        self.help = on;
+        self.hold();
+    }
+
+    fn show_ask(&mut self, on: bool) {
+        self.ask = on;
+        if let (false, Some(watch)) = (on, self.session.as_ref().and_then(|s| s.watch.as_ref())) {
+            watch.play_on(Instant::now());
+        }
+        self.hold();
+    }
+
+    /// Het spel staat stil zolang er iets overheen staat.
+    fn hold(&mut self) {
+        self.release = true;
         if let Some(session) = &self.session {
-            session.pause.store(on, Ordering::Relaxed);
+            session.pause.store(self.help || self.ask, Ordering::Relaxed);
         }
     }
 }
@@ -78,6 +95,15 @@ struct Copying {
     system: &'static System,
     game: Game,
     copy: storage::Copy,
+    /// Waarom dit nodig is.
+    why: String,
+}
+
+/// Game op het netwerk waarvan we meten of hij rechtstreeks te spelen is.
+struct Testing {
+    system: &'static System,
+    game: Game,
+    test: network::Test,
 }
 
 /// Samen ingedrukt: terug naar de spellenlijst.
@@ -98,6 +124,7 @@ pub struct App {
     /// Vondsten per map; een trage netwerkschijf houdt de andere mappen niet op.
     found: BTreeMap<PathBuf, Shelves>,
     scan: Option<Receiver<(PathBuf, Shelves)>>,
+    testing: Option<Testing>,
     copying: Option<Copying>,
     settings: Option<Settings>,
     importing: Option<firmware::Import>,
@@ -150,6 +177,7 @@ impl App {
             shelves: Shelves::new(),
             found: BTreeMap::new(),
             scan: None,
+            testing: None,
             copying: None,
             settings: None,
             importing: None,
@@ -271,17 +299,57 @@ impl App {
 
     fn launch(&mut self, ctx: &egui::Context) {
         let Some((system, game)) = self.selected() else { return };
-        if game.copy_first || storage::online_only(&game.path) {
-            let copy = storage::start_copy(game.path.clone(), Config::cache_dir(), self.config.cache_gb << 30);
-            self.copying = Some(Copying { system, game, copy });
-            return;
+        if storage::online_only(&game.path) {
+            return self.copy(system, game, "Deze game staat nog helemaal in de cloud en moet eerst binnenkomen.".into());
         }
-        let path = game.path.clone();
-        self.start(system, game, &path, ctx);
+        match game.place {
+            Place::Here => {
+                let path = game.path.clone();
+                self.start(system, game, &path, ctx);
+            }
+            Place::Remote => {
+                let test = network::start_test(system.id, game.path.clone(), Config::cache_dir());
+                self.testing = Some(Testing { system, game, test });
+            }
+            Place::CopyFirst => self.copy(system, game, "Je hebt voor deze map ingesteld dat games eerst gekopieerd worden.".into()),
+        }
+    }
+
+    fn copy(&mut self, system: &'static System, game: Game, why: String) {
+        let copy = storage::start_copy(game.path.clone(), Config::cache_dir(), self.config.cache_gb << 30);
+        self.copying = Some(Copying { system, game, copy, why });
+    }
+
+    fn poll_test(&mut self, ctx: &egui::Context) {
+        let Some(Testing { system, game, test }) = self.testing.take_if(|t| t.test.result.is_finished()) else {
+            if self.testing.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            return;
+        };
+        let advice = test.result.join().unwrap_or_else(|_| Err("Interne fout bij het testen van het netwerk".into()));
+        match advice {
+            Ok(Advice::Direct) => {
+                let path = game.path.clone();
+                self.start(system, game, &path, ctx);
+            }
+            Ok(Advice::Copied(path)) => self.start(system, game, &path, ctx),
+            Ok(Advice::Copy(why)) => self.copy(system, game, why),
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    /// Het netwerk hapert en de speler kiest voor een kopie: spel dicht, kopiëren en opnieuw starten.
+    fn move_here(&mut self) {
+        let Some(own) = &self.session else { return };
+        let Some(system) = crate::systems::get(own.system) else { return };
+        let game = own.game.clone();
+        self.close_session();
+        self.copy(system, game, "Daarna start het spel vanaf je eigen schijf, zonder haperingen door het netwerk.".into());
     }
 
     fn poll_copy(&mut self, ctx: &egui::Context) {
-        let Some(Copying { system, game, copy }) = self.copying.take_if(|c| c.copy.result.is_finished()) else {
+        let Some(Copying { system, game, copy, .. }) = self.copying.take_if(|c| c.copy.result.is_finished()) else {
             if self.copying.is_some() {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
@@ -306,32 +374,29 @@ impl App {
             let fps = if retro { launch::RETRO_FPS } else { self.config.fps };
             let session = if retro {
                 let save = launch::SaveFile::new(&self.config, system, &original);
-                Ok(launch::start_retro(path, save, self.config.volume, wake))
+                launch::start_retro(path, save, self.config.volume, wake)
             } else {
-                launch::start_own(path, launch::SwitchFiles::new(&self.config), fps, wake)
+                let network = game.place == Place::Remote && path == original;
+                launch::start_own(path, launch::SwitchFiles::new(&self.config), network, fps, wake)
             };
-            match session {
-                Ok(session) => {
-                    self.remember(original);
-                    self.session = Some(Own {
-                        name: game.name.clone(),
-                        session: Some(session),
-                        text: String::new(),
-                        status: "Bezig…".into(),
-                        picture: None,
-                        pacer: Pacer::new(fps),
-                        system: system.id,
-                        game,
-                        running: None,
-                        area: egui::Rect::NOTHING,
-                        help: false,
-                        release: false,
-                        held: 0,
-                        hint: egui::Rect::NOTHING,
-                    });
-                }
-                Err(e) => self.message = Some(e),
-            }
+            self.remember(original);
+            self.session = Some(Own {
+                name: game.name.clone(),
+                session: Some(session),
+                text: String::new(),
+                status: "Bezig…".into(),
+                picture: None,
+                pacer: Pacer::new(fps),
+                system: system.id,
+                game,
+                running: None,
+                area: egui::Rect::NOTHING,
+                help: false,
+                ask: false,
+                release: false,
+                held: 0,
+                hint: egui::Rect::NOTHING,
+            });
             return;
         }
         let Some(choice) = launch::choose(&self.config, system, &game, &self.installed) else {
@@ -364,6 +429,13 @@ impl App {
     }
 
     fn act(&mut self, action: Action, ctx: &egui::Context) {
+        if let Some(testing) = self.testing.take_if(|_| action == Action::Back) {
+            testing.test.stop.store(true, Ordering::Relaxed);
+            return;
+        }
+        if self.testing.is_some() {
+            return;
+        }
         if let Some(copying) = &self.copying {
             if action == Action::Back {
                 copying.copy.stop.store(true, Ordering::Relaxed);
@@ -380,6 +452,16 @@ impl App {
             match action {
                 Action::Accept => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Action::Back | Action::Menu => self.confirm_quit = false,
+                _ => {}
+            }
+            return;
+        }
+        if let Some(own) = self.session.as_mut().filter(|own| own.ask) {
+            // Doorspelen zit onder de knop die je in een spel het vaakst indrukt, zodat je het
+            // spel nooit per ongeluk sluit.
+            match action {
+                Action::Accept | Action::Back => own.show_ask(false),
+                Action::SwitchEngine => self.move_here(),
                 _ => {}
             }
             return;
@@ -417,7 +499,7 @@ impl App {
 
     /// Staat het overzicht open, zonder iets erbovenop?
     fn browsing(&self) -> bool {
-        let busy = self.copying.is_some() || self.importing.is_some() || self.running.is_some() || self.session.is_some();
+        let busy = self.testing.is_some() || self.copying.is_some() || self.importing.is_some() || self.running.is_some() || self.session.is_some();
         !busy && !self.confirm_quit && self.message.is_none() && self.settings.is_none() && self.ignore_until.is_none_or(|t| Instant::now() >= t)
     }
 
@@ -425,7 +507,11 @@ impl App {
         self.ignore_until = Some(Instant::now() + Duration::from_millis(300));
         if let Some(session) = self.session.take().and_then(|own| own.session) {
             session.stop.store(true, Ordering::Relaxed);
-            let _ = session.result.join();
+            // Een spel dat op het netwerk wacht kan het venster lang ophouden. Afwachten hoeft daar
+            // niet: een Switch-spel schrijft zijn voortgang meteen weg.
+            if session.watch.is_none() {
+                let _ = session.result.join();
+            }
         }
     }
 
@@ -455,12 +541,16 @@ impl App {
             (toggle, leave) = (true, false);
         }
         own.held = pressed;
+        if !own.help && !own.ask && own.session.as_ref().and_then(|s| s.watch.as_ref()).is_some_and(|w| w.trouble(Instant::now())) {
+            own.show_ask(true);
+        }
+        toggle &= !own.ask;
         if toggle {
             own.show_help(!own.help);
         }
         let Some(session) = &own.session else { return };
         own.release &= pressed != 0 || pad.touch.is_some();
-        *session.pad.lock().unwrap() = if own.help || own.release { Default::default() } else { pad };
+        *session.pad.lock().unwrap() = if own.help || own.ask || own.release { Default::default() } else { pad };
         if own.running.is_none() && session.progress.load(Ordering::Relaxed) == launch::RUNNING {
             own.running = Some(Instant::now());
         }
@@ -659,6 +749,33 @@ impl App {
         });
     }
 
+    /// Tijdens het spelen: het netwerk houdt het niet bij, wat wil de speler?
+    fn ask_to_copy(&mut self, ctx: &egui::Context) {
+        if !self.session.as_ref().is_some_and(|own| own.ask && own.session.is_some()) {
+            return;
+        }
+        let look = self.look;
+        let (play, copy) = (self.hint(buttons::SOUTH), self.hint(buttons::WEST));
+        let (mut go_on, mut here) = (false, false);
+        dialog(ctx, "haperen", look, |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new("Het netwerk hapert").size(22.0).strong());
+            ui.add_space(4.0);
+            ui.label("Het spel moet te lang op het netwerk wachten, bijvoorbeeld door zwakke wifi. Je kunt het op je eigen schijf zetten; dan speelt het zonder netwerk.");
+            ui.label(RichText::new("Het spel sluit dan en begint daarna opnieuw. Wat je in het spel nog niet hebt opgeslagen ben je kwijt.").color(look.warn));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                go_on = pad_button(ui, "Verder spelen", &play, look).clicked();
+                here = pad_button(ui, "Op eigen schijf zetten", &copy, look).clicked();
+            });
+        });
+        if here {
+            self.move_here();
+        } else if let Some(own) = self.session.as_mut().filter(|_| go_on) {
+            own.show_ask(false);
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         let look = self.look;
         let (yes, no) = (self.hint(buttons::SOUTH), self.hint(buttons::EAST));
@@ -674,13 +791,30 @@ impl App {
                     import.stop.store(true, Ordering::Relaxed);
                 }
             });
-        } else if let Some(Copying { game, copy, .. }) = &self.copying {
+        } else if let Some(Testing { game, test, .. }) = &self.testing {
+            let mut stop = false;
+            dialog(ctx, "test", look, |ui| {
+                ui.set_width(480.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Netwerk wordt getest").size(20.0));
+                });
+                ui.label(RichText::new(format!("Is het snel genoeg, dan start {} rechtstreeks vanaf het netwerk.", game.name)).color(look.muted));
+                ui.add_space(8.0);
+                stop = pad_button(ui, "Stoppen", &no, look).clicked();
+            });
+            if stop {
+                test.stop.store(true, Ordering::Relaxed);
+                self.testing = None;
+            }
+        } else if let Some(Copying { game, copy, why, .. }) = &self.copying {
             let (done, total) = (copy.done.load(Ordering::Relaxed) as f64, copy.total.load(Ordering::Relaxed) as f64);
             const GB: f64 = 1e9;
             dialog(ctx, "copy", look, |ui| {
                 ui.set_width(480.0);
                 ui.label(RichText::new(format!("{} wordt klaargezet", game.name)).size(20.0));
-                ui.label(RichText::new("Dat hoeft alleen de eerste keer; daarna start hij meteen.").color(look.muted));
+                ui.label(RichText::new(why).color(look.muted));
+                ui.label(RichText::new("Kopiëren hoeft maar één keer. Het spel start vanzelf als het klaar is.").color(look.muted));
                 ui.add_space(8.0);
                 ui.add(egui::ProgressBar::new((done / total.max(1.0)) as f32).text(format!("{:.2} van {:.2} GB", done / GB, total / GB)));
                 ui.add_space(8.0);
@@ -723,6 +857,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.poll_measure();
+        self.poll_test(ctx);
         self.poll_copy(ctx);
         self.poll_game(ctx);
         self.play(ctx);
@@ -782,6 +917,7 @@ impl eframe::App for App {
                 self.overlay_hint(ui);
             });
             self.overlay(ui.ctx());
+            self.ask_to_copy(ui.ctx());
             return;
         }
         self.decor.paint(ui, look);

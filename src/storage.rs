@@ -1,5 +1,5 @@
-//! Games van een netwerkschijf of uit de cloud. Die worden eerst naar de eigen schijf gekopieerd,
-//! want tijdens het spelen op het netwerk wachten geeft gestotter.
+//! Games van een netwerkschijf of uit de cloud naar de eigen schijf kopiëren. Dat gebeurt als het
+//! netwerk te traag is om rechtstreeks te spelen; zie `network`.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -174,17 +174,39 @@ fn make_room(cache: &Path, keep: &str, needed: u64, limit: u64) {
     }
 }
 
-fn copy(source: &Path, cache: &Path, limit: u64, done: &AtomicU64, total: &AtomicU64, stop: &AtomicBool) -> io::Result<PathBuf> {
+pub fn all_parts(path: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    parts(source, &mut files)?;
+    parts(path, &mut files)?;
+    Ok(files)
+}
+
+fn same(from: &fs::Metadata, to: &Path) -> bool {
+    fs::metadata(to).is_ok_and(|m| m.len() == from.len() && m.modified().ok() == from.modified().ok())
+}
+
+/// De kopie van deze game, als die er compleet is en nog klopt.
+pub fn copied(source: &Path, cache: &Path) -> io::Result<Option<PathBuf>> {
+    let dir = cache.join(key(source));
+    for from in all_parts(source)? {
+        let info = fs::metadata(&from)?;
+        if !same(&info, &dir.join(from.file_name().ok_or(io::ErrorKind::InvalidInput)?)) {
+            return Ok(None);
+        }
+    }
+    // Bijhouden dat hij weer gespeeld is, zodat hij niet als eerste wordt opgeruimd.
+    let _ = fs::write(dir.join(USED), source.to_string_lossy().as_bytes());
+    Ok(source.file_name().map(|name| dir.join(name)))
+}
+
+fn copy(source: &Path, cache: &Path, limit: u64, done: &AtomicU64, total: &AtomicU64, stop: &AtomicBool) -> io::Result<PathBuf> {
+    let files = all_parts(source)?;
     let name = key(source);
     let dir = cache.join(&name);
     let mut todo = Vec::new();
     for from in files {
         let info = fs::metadata(&from)?;
         let to = dir.join(from.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-        let same = fs::metadata(&to).is_ok_and(|m| m.len() == info.len() && m.modified().ok() == info.modified().ok());
-        if !same {
+        if !same(&info, &to) {
             total.fetch_add(info.len(), Ordering::Relaxed);
             todo.push((from, to, info));
         }

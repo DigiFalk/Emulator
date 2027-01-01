@@ -9,8 +9,19 @@ pub struct Game {
     pub name: String,
     pub path: PathBuf,
     pub title_id: Option<u64>,
-    /// Staat op het netwerk of in de cloud: eerst kopiëren.
-    pub copy_first: bool,
+    pub place: Place,
+}
+
+/// Waar een game staat, en dus hoe hij start.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Place {
+    /// Op dit apparaat, of de gebruiker wil nooit kopiëren.
+    #[default]
+    Here,
+    /// Op het netwerk of in de cloud: eerst meten of rechtstreeks spelen kan.
+    Remote,
+    /// De gebruiker wil altijd eerst kopiëren.
+    CopyFirst,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -39,8 +50,12 @@ pub fn scan_folder(folder: &Folder) -> Shelves {
         }
         None => scan(&folder.path),
     };
-    let copy_first = folder.copy_first.unwrap_or_else(|| storage::is_remote(&folder.path));
-    shelves.values_mut().flat_map(|s| &mut s.games).for_each(|g| g.copy_first = copy_first);
+    let place = match folder.copy_first {
+        Some(true) => Place::CopyFirst,
+        None if storage::is_remote(&folder.path) => Place::Remote,
+        _ => Place::Here,
+    };
+    shelves.values_mut().flat_map(|s| &mut s.games).for_each(|g| g.place = place);
     sort(&mut shelves);
     shelves
 }
@@ -135,7 +150,7 @@ fn add_files(system: &System, files: Vec<PathBuf>, shelf: &mut Shelf) {
             shelf.addons.push(path);
             continue;
         }
-        shelf.games.push(Game { name: clean_name(&stem), path, title_id, copy_first: false });
+        shelf.games.push(Game { name: clean_name(&stem), path, title_id, place: Place::Here });
     }
 }
 
@@ -212,7 +227,7 @@ mod tests {
         put(".verborgen.gba", "");
 
         let shelves = scan_folder(&Folder { path: tmp.path().into(), copy_first: Some(true) });
-        assert!(shelves["switch"].games.iter().all(|g| g.copy_first));
+        assert!(shelves["switch"].games.iter().all(|g| g.place == Place::CopyFirst));
         let switch = &shelves["switch"];
         assert_eq!(switch.games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["alpha", "Beta"]);
         assert_eq!((switch.addons.len(), switch.compressed), (2, 1));

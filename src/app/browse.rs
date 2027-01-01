@@ -6,7 +6,7 @@ use crate::device;
 use crate::engine;
 use crate::gamepad::Action;
 use crate::launch;
-use crate::library::Game;
+use crate::library::{Game, Place};
 use crate::systems::{System, SYSTEMS};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke};
 use std::path::PathBuf;
@@ -542,7 +542,11 @@ impl App {
                 Some(engine) => format!("speelt met {}", engine.name),
                 None => "nog geen emulator gevonden".into(),
             };
-            let copy = if game.copy_first { "  ·  wordt eerst gekopieerd" } else { "" };
+            let copy = match game.place {
+                Place::Here => "",
+                Place::Remote => "  ·  op het netwerk",
+                Place::CopyFirst => "  ·  wordt eerst gekopieerd",
+            };
             let mut info = format!("{}  ·  {runs}{copy}", system.name);
             if let Some(shelf) = self.shelves.get(system.id).filter(|_| self.browse.filter.is_some()) {
                 if !shelf.addons.is_empty() {

@@ -7,6 +7,7 @@ pub mod firmware;
 pub mod gamepad;
 pub mod launch;
 pub mod library;
+pub mod network;
 pub mod nx;
 pub mod pacer;
 pub mod storage;
