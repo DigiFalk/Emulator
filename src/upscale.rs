@@ -1,8 +1,8 @@
 //! Vergroot het beeld van oude consoles op de videochip.
 //!
-//! Aan: schuine randen worden herkend en glad getrokken, in plaats van trapjes van grote blokken.
-//! Het idee komt van de bekende xBR-filters: kijk per beeldpunt welke kant een rand op loopt, en
-//! snijd de hoek af langs die lijn. Uit: de beeldpunten blijven blokjes, maar wel allemaal even
+//! Aan: doorlopende schuine lijnen worden glad getrokken, in plaats van trapjes van grote blokken.
+//! Al het andere blijft precies zoals het getekend is; filters die elke hoek afronden maken van
+//! kleine letters en gezichten vlekken. Uit: de beeldpunten blijven blokjes, maar wel allemaal even
 //! groot, ook als het scherm geen heel aantal keer groter is.
 
 use eframe::egui::{self, Rect, TextureId};
@@ -64,40 +64,45 @@ void main() {
         turn_x = ivec2(1, 0);
         turn_y = ivec2(0, 1);
         vec3 e = at(base);
+        vec3 ground = blocks(pos);
         float best = 0.0;
         vec3 cut = e;
+        float soft = 0.7 / min(scale.x, scale.y);
         // Elk van de vier hoeken, steeds gedraaid alsof het de hoek rechtsonder is.
         for (int k = 0; k < 4; k++) {
             vec2 q = vec2(dot(mid, vec2(turn_x)), dot(mid, vec2(turn_y))) + 0.5;
             vec3 f = near(1, 0), h = near(0, 1);
-            // In een vlak is er niets te snijden; dat scheelt de videochip het meeste werk.
-            if (q.x + q.y > 0.9 && !same(e, f) && !same(e, h)) {
-                vec3 b = near(0, -1), c = near(1, -1), d = near(-1, 0), g = near(-1, 1), i = near(1, 1);
-                vec3 f4 = near(2, 0), i4 = near(2, 1), h5 = near(0, 2), i5 = near(1, 2);
-                float along = diff(e, c) + diff(e, g) + diff(i, h5) + diff(i, f4) + 4.0 * diff(h, f);
-                float across = diff(h, d) + diff(h, i5) + diff(f, i4) + diff(f, b) + 4.0 * diff(e, i);
-                bool corner = (!same(f, b) && !same(f, c)) || (!same(h, d) && !same(h, g)) ||
-                    (same(e, i) && ((!same(f, f4) && !same(f, i4)) || (!same(h, h5) && !same(h, i5)))) ||
-                    same(e, g) || same(e, c);
-                if (along < across && corner) {
-                    float soft = 0.7 / min(scale.x, scale.y);
-                    // Schuin onder 45 graden, en vlakke en steile lijnen.
-                    float amount = smoothstep(-soft, soft, (q.x + q.y - 1.5) * 0.7071);
-                    if (2.0 * diff(f, g) <= diff(h, c) && !same(e, g) && !same(d, g))
-                        amount = max(amount, smoothstep(-soft, soft, (0.5 * q.x + q.y - 1.0) * 0.8944));
-                    if (diff(f, g) >= 2.0 * diff(h, c) && !same(e, c) && !same(b, c))
-                        amount = max(amount, smoothstep(-soft, soft, (q.x + 0.5 * q.y - 1.0) * 0.8944));
-                    if (amount > best) {
-                        best = amount;
-                        cut = diff(e, f) <= diff(e, h) ? f : h;
-                    }
+            if (q.x + q.y > 1.0 && !same(e, f) && !same(e, h) && same(f, h)) {
+                // Alleen een lijn die aan beide kanten doorloopt is echt schuin. Losse hoekjes horen
+                // bij de tekening: letters en figuurtjes worden onleesbaar als je die afrondt.
+                bool up = same(e, near(1, -1)), down = same(e, near(-1, 1));
+                float amount = 0.0;
+                bool line = false;
+                if (up && down) {
+                    line = true;
+                    amount = smoothstep(-soft, soft, (q.x + q.y - 1.5) * 0.7071);
+                }
+                // Treden van twee breed, en van twee hoog.
+                if (up && !down && same(e, near(-1, 0)) && same(e, near(-2, 1)) && same(e, near(2, -1)) && same(f, near(-1, 1))) {
+                    line = true;
+                    amount = max(amount, smoothstep(-soft, soft, (0.5 * q.x + q.y - 1.25) * 0.8944));
+                }
+                if (down && !up && same(e, near(0, -1)) && same(e, near(1, -2)) && same(e, near(-1, 2)) && same(f, near(1, -1))) {
+                    line = true;
+                    amount = max(amount, smoothstep(-soft, soft, (q.x + 0.5 * q.y - 1.25) * 0.8944));
+                }
+                if (line) {
+                    // Hier bepaalt de schuine lijn de rand, niet het blokje.
+                    ground = e;
+                    best = amount;
+                    cut = f;
                 }
             }
             ivec2 old = turn_x;
             turn_x = turn_y;
             turn_y = -old;
         }
-        color = vec4(mix(e, cut, best), 1.0);
+        color = vec4(mix(ground, cut, best), 1.0);
     }
 }";
 

@@ -430,7 +430,7 @@ impl App {
                     Row::Open(page) => (page.title().into(), "›".into()),
                     Row::Fullscreen => ("Beeld (F11)".into(), if full { "volledig scherm" } else { "venster met taakbalk" }.into()),
                     Row::Fps => ("Beelden per seconde (Switch)".into(), if self.config.fps >= 60 { "hooguit 60" } else { "30, in een vast ritme" }.into()),
-                    Row::Upscale => ("Opschalen (oude consoles)".into(), if self.config.upscale { "aan: gladde randen" } else { "uit: originele beeldpunten" }.into()),
+                    Row::Upscale => ("Opschalen (oude consoles)".into(), if self.config.upscale { "aan: gladde schuine lijnen" } else { "uit: originele beeldpunten" }.into()),
                     Row::Volume => ("Geluid (oude consoles)".into(), if self.config.volume == 0 { "uit".into() } else { format!("{}%", self.config.volume) }),
                     Row::Look => ("Uitstraling".into(), self.config.look.name().into()),
                     Row::View => ("Weergave van games".into(), if self.config.carousel { "3D-hoesjes" } else { "tegels" }.into()),
