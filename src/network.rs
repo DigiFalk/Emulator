@@ -138,6 +138,8 @@ struct Seen {
     /// Begin van het stukje waar het spel nu op wacht.
     waiting: Option<Instant>,
     quiet_until: Option<Instant>,
+    /// De game staat intussen op de eigen schijf.
+    local: Option<PathBuf>,
 }
 
 impl Watch {
@@ -161,7 +163,7 @@ impl Watch {
     /// Hapert het zo dat we de speler een keuze moeten geven?
     pub fn trouble(&self, now: Instant) -> bool {
         let seen = self.0.lock().unwrap();
-        if seen.quiet_until.is_some_and(|t| now < t) {
+        if seen.local.is_some() || seen.quiet_until.is_some_and(|t| now < t) {
             return false;
         }
         let often = seen.slow.len() >= TOO_OFTEN && seen.slow.front().is_some_and(|t| now - *t < WITHIN);
@@ -173,13 +175,18 @@ impl Watch {
         seen.slow.clear();
         seen.quiet_until = Some(now + QUIET);
     }
+
+    /// Laat het lopende spel voortaan uit deze kopie lezen.
+    pub fn move_to(&self, copy: PathBuf) {
+        self.0.lock().unwrap().local = Some(copy);
+    }
 }
 
 /// Een bestand op het netwerk. Valt de verbinding weg, dan proberen we het opnieuw in plaats van
 /// het spel te laten vastlopen.
 pub struct Remote {
-    path: PathBuf,
-    file: Mutex<Option<File>>,
+    /// Waar het nu staat, en het open bestand als de verbinding er is.
+    file: Mutex<(PathBuf, Option<File>)>,
     size: u64,
     watch: Arc<Watch>,
     stop: Arc<AtomicBool>,
@@ -193,12 +200,15 @@ impl Remote {
     pub fn open(path: &Path, watch: Arc<Watch>, stop: Arc<AtomicBool>) -> io::Result<Self> {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
-        Ok(Self { path: path.into(), file: Mutex::new(Some(file)), size, watch, stop })
+        Ok(Self { file: Mutex::new((path.into(), Some(file))), size, watch, stop })
     }
 
-    fn try_read(&self, file: &mut Option<File>, at: u64, out: &mut [u8]) -> io::Result<()> {
+    fn try_read(&self, (path, file): &mut (PathBuf, Option<File>), at: u64, out: &mut [u8]) -> io::Result<()> {
+        if let Some(copy) = self.watch.0.lock().unwrap().local.as_ref().filter(|copy| *copy != path) {
+            (*path, *file) = (copy.clone(), None);
+        }
         if file.is_none() {
-            let new = File::open(&self.path)?;
+            let new = File::open(path)?;
             if new.metadata()?.len() != self.size {
                 return Err(io::Error::other("het bestand is intussen veranderd"));
             }
@@ -223,7 +233,7 @@ impl Source for Remote {
                 match self.try_read(&mut file, at + (i * 4 * BLOCK) as u64, part) {
                     Err(e) if self.stop.load(Ordering::Relaxed) || begin.elapsed() > PATIENCE => break Err(e),
                     Err(_) => {
-                        *file = None;
+                        file.1 = None;
                         std::thread::sleep(RETRY);
                     }
                     ok => break ok,
@@ -300,7 +310,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let remote = Remote::open(&path, Arc::default(), stop.clone()).unwrap();
         // Verbinding weg en even later weer terug.
-        *remote.file.lock().unwrap() = None;
+        remote.file.lock().unwrap().1 = None;
         fs::rename(&path, tmp.path().join("weg")).unwrap();
         let back = std::thread::spawn({
             let (from, to) = (tmp.path().join("weg"), path.clone());
@@ -313,8 +323,15 @@ mod tests {
         remote.read_at(2, &mut out).unwrap();
         assert_eq!(&out, b"cde");
         back.join().unwrap();
-        *remote.file.lock().unwrap() = None;
+        // Naar een kopie op de eigen schijf, zonder dat het spel iets merkt.
+        let copy = tmp.path().join("kopie.nsp");
+        fs::write(&copy, b"ABCDEF").unwrap();
+        remote.watch.move_to(copy.clone());
         fs::remove_file(&path).unwrap();
+        remote.read_at(2, &mut out).unwrap();
+        assert_eq!(&out, b"CDE");
+        remote.file.lock().unwrap().1 = None;
+        fs::remove_file(&copy).unwrap();
         stop.store(true, Ordering::Relaxed);
         assert!(remote.read_at(0, &mut out).is_err(), "stoppen wacht niet op het netwerk");
     }

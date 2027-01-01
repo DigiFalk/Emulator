@@ -59,6 +59,9 @@ struct Own {
     help: bool,
     /// Het netwerk hapert: wil de speler de game op zijn eigen schijf?
     ask: bool,
+    /// Kopie die gemaakt wordt terwijl het spel stilstaat; daarna leest het daaruit verder.
+    moving: Option<storage::Copy>,
+    move_failed: Option<String>,
     /// Na het overzicht krijgt het spel pas weer knoppen als alles is losgelaten.
     release: bool,
     /// Stond de knop voor het overzicht net ook al ingedrukt?
@@ -67,10 +70,24 @@ struct Own {
     hint: egui::Rect,
 }
 
+fn copy_progress(ui: &mut egui::Ui, copy: &storage::Copy) {
+    let [done, total] = [&copy.done, &copy.total].map(|v| v.load(Ordering::Relaxed) as f64);
+    const GB: f64 = 1e9;
+    ui.add_space(8.0);
+    ui.add(egui::ProgressBar::new((done / total.max(1.0)) as f32).text(format!("{:.2} van {:.2} GB", done / GB, total / GB)));
+    ui.add_space(8.0);
+}
+
 impl Own {
     fn show_help(&mut self, on: bool) {
         self.help = on;
         self.hold();
+    }
+
+    fn stop_moving(&self) {
+        if let Some(copy) = &self.moving {
+            copy.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     fn show_ask(&mut self, on: bool) {
@@ -79,6 +96,27 @@ impl Own {
             watch.play_on(Instant::now());
         }
         self.hold();
+    }
+
+    /// Is de kopie klaar, dan gaat het spel verder waar het was.
+    fn poll_move(&mut self, ctx: &egui::Context) {
+        let Some(copy) = self.moving.take_if(|c| c.result.is_finished()) else {
+            if self.moving.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            return;
+        };
+        let stopped = copy.stop.load(Ordering::Relaxed);
+        match copy.result.join().unwrap_or_else(|_| Err("Interne fout bij het kopiëren".into())) {
+            Ok(path) => {
+                if let Some(watch) = self.session.as_ref().and_then(|s| s.watch.as_ref()) {
+                    watch.move_to(path);
+                }
+                self.show_ask(false);
+            }
+            Err(_) if stopped => self.show_ask(false),
+            Err(e) => self.move_failed = Some(e),
+        }
     }
 
     /// Het spel staat stil zolang er iets overheen staat.
@@ -339,13 +377,11 @@ impl App {
         }
     }
 
-    /// Het netwerk hapert en de speler kiest voor een kopie: spel dicht, kopiëren en opnieuw starten.
+    /// Het netwerk hapert en de speler kiest voor een kopie. Het spel blijft zolang stilstaan.
     fn move_here(&mut self) {
-        let Some(own) = &self.session else { return };
-        let Some(system) = crate::systems::get(own.system) else { return };
-        let game = own.game.clone();
-        self.close_session();
-        self.copy(system, game, "Daarna start het spel vanaf je eigen schijf, zonder haperingen door het netwerk.".into());
+        let Some(own) = &mut self.session else { return };
+        own.move_failed = None;
+        own.moving = Some(storage::start_copy(own.game.path.clone(), Config::cache_dir(), self.config.cache_gb << 30));
     }
 
     fn poll_copy(&mut self, ctx: &egui::Context) {
@@ -393,6 +429,8 @@ impl App {
                 area: egui::Rect::NOTHING,
                 help: false,
                 ask: false,
+                moving: None,
+                move_failed: None,
                 release: false,
                 held: 0,
                 hint: egui::Rect::NOTHING,
@@ -460,6 +498,8 @@ impl App {
             // Doorspelen zit onder de knop die je in een spel het vaakst indrukt, zodat je het
             // spel nooit per ongeluk sluit.
             match action {
+                Action::Back if own.moving.is_some() => own.stop_moving(),
+                _ if own.moving.is_some() => {}
                 Action::Accept | Action::Back => own.show_ask(false),
                 Action::SwitchEngine => self.move_here(),
                 _ => {}
@@ -505,7 +545,9 @@ impl App {
 
     fn close_session(&mut self) {
         self.ignore_until = Some(Instant::now() + Duration::from_millis(300));
-        if let Some(session) = self.session.take().and_then(|own| own.session) {
+        let own = self.session.take();
+        own.iter().for_each(Own::stop_moving);
+        if let Some(session) = own.and_then(|own| own.session) {
             session.stop.store(true, Ordering::Relaxed);
             // Een spel dat op het netwerk wacht kan het venster lang ophouden. Afwachten hoeft daar
             // niet: een Switch-spel schrijft zijn voortgang meteen weg.
@@ -520,6 +562,7 @@ impl App {
         let mut pad = *self.controllers.pad.lock().unwrap();
         let keys = settings::game_keys(&self.config);
         let Some(own) = &mut self.session else { return };
+        own.poll_move(ctx);
         if own.session.is_none() {
             return;
         }
@@ -751,10 +794,22 @@ impl App {
 
     /// Tijdens het spelen: het netwerk houdt het niet bij, wat wil de speler?
     fn ask_to_copy(&mut self, ctx: &egui::Context) {
-        if !self.session.as_ref().is_some_and(|own| own.ask && own.session.is_some()) {
+        let Some(own) = self.session.as_ref().filter(|own| own.ask && own.session.is_some()) else { return };
+        let look = self.look;
+        if let Some(copy) = &own.moving {
+            let no = self.hint(buttons::EAST);
+            dialog(ctx, "verplaatsen", look, |ui| {
+                ui.set_width(480.0);
+                ui.label(RichText::new("Het spel staat op pauze").size(20.0));
+                ui.label(RichText::new(format!("{} wordt op je eigen schijf gezet. Daarna ga je verder waar je was.", own.name)).color(look.muted));
+                copy_progress(ui, copy);
+                if pad_button(ui, "Stoppen en doorspelen", &no, look).clicked() {
+                    own.stop_moving();
+                }
+            });
             return;
         }
-        let look = self.look;
+        let failed = own.move_failed.clone();
         let (play, copy) = (self.hint(buttons::SOUTH), self.hint(buttons::WEST));
         let (mut go_on, mut here) = (false, false);
         dialog(ctx, "haperen", look, |ui| {
@@ -762,7 +817,10 @@ impl App {
             ui.label(RichText::new("Het netwerk hapert").size(22.0).strong());
             ui.add_space(4.0);
             ui.label("Het spel moet te lang op het netwerk wachten, bijvoorbeeld door zwakke wifi. Je kunt het op je eigen schijf zetten; dan speelt het zonder netwerk.");
-            ui.label(RichText::new("Het spel sluit dan en begint daarna opnieuw. Wat je in het spel nog niet hebt opgeslagen ben je kwijt.").color(look.warn));
+            ui.label(RichText::new("Het spel blijft op pauze tijdens het kopiëren en gaat daarna verder waar je was.").color(look.muted));
+            if let Some(e) = failed {
+                ui.label(RichText::new(e).color(look.warn));
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 go_on = pad_button(ui, "Verder spelen", &play, look).clicked();
@@ -808,16 +866,12 @@ impl App {
                 self.testing = None;
             }
         } else if let Some(Copying { game, copy, why, .. }) = &self.copying {
-            let (done, total) = (copy.done.load(Ordering::Relaxed) as f64, copy.total.load(Ordering::Relaxed) as f64);
-            const GB: f64 = 1e9;
             dialog(ctx, "copy", look, |ui| {
                 ui.set_width(480.0);
                 ui.label(RichText::new(format!("{} wordt klaargezet", game.name)).size(20.0));
                 ui.label(RichText::new(why).color(look.muted));
                 ui.label(RichText::new("Kopiëren hoeft maar één keer. Het spel start vanzelf als het klaar is.").color(look.muted));
-                ui.add_space(8.0);
-                ui.add(egui::ProgressBar::new((done / total.max(1.0)) as f32).text(format!("{:.2} van {:.2} GB", done / GB, total / GB)));
-                ui.add_space(8.0);
+                copy_progress(ui, copy);
                 if pad_button(ui, "Stoppen", &no, look).clicked() {
                     copy.stop.store(true, Ordering::Relaxed);
                 }

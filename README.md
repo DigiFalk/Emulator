@@ -95,7 +95,8 @@ hoog genoeg voor de console (Switch: 25 MB per seconde), dan speelt hij rechtstr
 Is het te traag of valt het steeds stil, dan zegt hij waarom en kopieert hij de game eerst naar de eigen
 schijf. Kleine games, zoals die van de Game Boy, gaan bij het starten in één keer het geheugen in en
 spelen altijd rechtstreeks. Hapert het netwerk tijdens een Switch-spel, dan stopt het spel even en kies je:
-verder spelen of de game alsnog op de eigen schijf zetten. Bij losse engines kan HRG dat laatste niet zien.
+verder spelen of de game alsnog op de eigen schijf zetten. Na het kopiëren gaat het spel verder waar
+het was. Bij losse engines kan HRG dat laatste niet zien.
 
 We bewaren 50 GB aan kopieën (`cache_gb`); de langst niet gespeelde gaan het eerst weg. Inloggen bij een
 clouddienst doet het programma niet zelf: de app van die dienst moet de map tonen.
