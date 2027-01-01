@@ -3,6 +3,7 @@ on:
   push:
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     strategy:
@@ -44,6 +45,34 @@ jobs:
           if ($run.ExitCode) { throw "programma start niet: $($run.ExitCode)" }
           Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
           if (Test-Path "$app\emulator.exe") { throw 'verwijderen werkt niet' }
+      # Tijdelijk: herkent de scanner hier wat bij de gebruiker geblokkeerd werd?
+      - name: Geblokkeerde versie ophalen
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: HolyRetroGrail-Windows
+          run-id: 53165141283
+          github-token: ${{ github.token }}
+          path: target/geblokkeerd
+      # Een versie waar Defender iets in ziet, wordt niet aangeboden.
+      - name: Virusscan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $scan = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          & $scan -SignatureUpdate
+          Get-MpComputerStatus | Format-List AMServiceEnabled,AntivirusEnabled,AntivirusSignatureVersion,AntivirusSignatureLastUpdated
+          $found = $false
+          foreach ($file in 'target\geblokkeerd\HolyRetroGrail-installer.exe', 'target\release\emulator.exe', 'target\installer\HolyRetroGrail-installer.exe') {
+            if (!(Test-Path $file)) { "niet aanwezig: $file"; continue }
+            "== $file " + (Get-FileHash $file).Hash
+            & $scan -Scan -ScanType 3 -File (Resolve-Path $file).Path -DisableRemediation
+            "uitkomst: $LASTEXITCODE"
+            if ($LASTEXITCODE -and $file -notlike '*geblokkeerd*') { $found = $true }
+          }
+          if ($found) { throw 'Defender meldt iets, of de scan lukte niet' }
+          exit 0
       - name: Installer (Linux)
         if: runner.os == 'Linux'
         run: |
