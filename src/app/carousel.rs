@@ -4,7 +4,7 @@
 //! vlak in smalle stroken, zodat de plaatjes niet vervormen.
 
 use super::browse::Spot;
-use super::{App, MUTED, TEXT};
+use super::{title_font, App};
 use crate::systems::SYSTEMS;
 use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Galley, Pos2, Rect, Sense, Shape, Stroke, TextureId, Vec2};
@@ -120,6 +120,10 @@ struct Art {
     accent: Color32,
     name: Arc<Galley>,
     spine: Arc<Galley>,
+    light: f32,
+    /// 1 is helemaal zichtbaar, 0 verdwenen.
+    shown: f32,
+    edge: Color32,
 }
 
 fn case_size(cover: Option<Vec2>, framed: bool, height: f32) -> Vec2 {
@@ -132,7 +136,8 @@ fn case_size(cover: Option<Vec2>, framed: bool, height: f32) -> Vec2 {
     vec2(width, (width / ratio).min(height))
 }
 
-fn draw(painter: &egui::Painter, case: &Case, eye: Eye, art: &Art, light: f32, font: [usize; 2]) {
+fn draw(painter: &egui::Painter, case: &Case, eye: Eye, art: &Art, font: [usize; 2]) {
+    let Art { light, shown, edge, .. } = *art;
     let Vec2 { x: w, y: h } = case.size;
     let d = case.depth;
     let add = |mesh: Mesh| {
@@ -145,8 +150,7 @@ fn draw(painter: &egui::Painter, case: &Case, eye: Eye, art: &Art, light: f32, f
         let level = |y: f32| if mirrored { -(1.0 - y) * h * SEEN } else { (1.0 - y) * h };
         let tint = |color: Color32, l: f32| {
             move |y: f32| {
-                let color = shade(color, l * light);
-                if mirrored { color.gamma_multiply(y * 0.28) } else { color }
+                shade(color, l * light).gamma_multiply(if mirrored { y * 0.28 * shown } else { shown })
             }
         };
         // De spiegeling toont alleen het onderste stuk, ondersteboven.
@@ -178,27 +182,27 @@ fn draw(painter: &egui::Painter, case: &Case, eye: Eye, art: &Art, light: f32, f
             let top = (h - ih) * 0.62;
             add(surface(id, full, |x, y| on_front(vec2(margin + x * iw, top + y * ih)), tint(Color32::WHITE, 1.0)));
             if art.name.size().y < top - margin {
-                add(text(&art.name, font, |p| on_front(p + vec2(margin, (top - art.name.size().y) / 2.0)), shade(Color32::WHITE, light)));
+                add(text(&art.name, font, |p| on_front(p + vec2(margin, (top - art.name.size().y) / 2.0)), shade(Color32::WHITE, light).gamma_multiply(shown)));
             }
         } else if art.cover.is_none() {
             let top = ((h - art.name.size().y) / 2.0).max(margin);
-            add(text(&art.name, font, |p| on_front(p + vec2(margin, top)), shade(Color32::WHITE, light)));
+            add(text(&art.name, font, |p| on_front(p + vec2(margin, top)), shade(Color32::WHITE, light).gamma_multiply(shown)));
         }
         if case.side_visible(eye, true) {
             // Van boven naar beneden op de rug, zoals op een echt hoesje.
             let inset = (d - art.spine.size().y) / 2.0;
             let on_spine = |p: Vec2| case.point(eye, 0.0, h - margin - p.x, inset + p.y);
-            add(text(&art.spine, font, on_spine, shade(Color32::WHITE, 0.9 * light)));
+            add(text(&art.spine, font, on_spine, shade(Color32::WHITE, 0.9 * light).gamma_multiply(shown)));
         }
         // Zachte rand tegen kartels.
-        let edge = Stroke::new(1.5, shade(Color32::from_gray(150), light * 0.6));
-        painter.add(Shape::closed_line(case.front(eye).to_vec(), edge));
+        painter.add(Shape::closed_line(case.front(eye).to_vec(), Stroke::new(1.5, edge.gamma_multiply(shown))));
     }
 }
 
 impl App {
     /// Tekent de rij; geeft aan of het voorste hoesje is aangeklikt.
     pub(super) fn carousel(&mut self, ui: &mut egui::Ui, games: &[Spot], mixed: bool) -> bool {
+        let look = self.look;
         let (area, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let last = games.len().saturating_sub(1);
         // Ruimte voor de spiegeling en de naam onderaan.
@@ -248,10 +252,12 @@ impl App {
             let mut short = egui::text::LayoutJob::simple_singleline(game.name.clone(), FontId::proportional(height * 0.045), Color32::WHITE);
             short.wrap = egui::text::TextWrapping::truncate_at_width(size.y * 0.86);
             let spine = painter.layout_job(short);
-            let art = Art { cover, framed, accent: Color32::from_rgb(r, g, b), name, spine };
             // Verder weg is donkerder, en aan het eind van de rij verdwijnen ze.
-            let light = (1.0 - offset.abs().min(1.0) * 0.3) * ((SIDE - offset.abs()) / 2.5).clamp(0.0, 1.0);
-            draw(&painter, &case, eye, &art, light, font);
+            let light = egui::lerp(1.0..=look.side_light(), offset.abs().min(1.0));
+            let shown = ((SIDE - offset.abs()) / 2.5).clamp(0.0, 1.0);
+            let edge = if offset.abs() < 0.5 { look.gold } else { look.line };
+            let art = Art { cover, framed, accent: Color32::from_rgb(r, g, b), name, spine, light, shown, edge };
+            draw(&painter, &case, eye, &art, font);
             if pointer.is_some_and(|p| Rect::from_points(&case.front(eye)).contains(p)) {
                 under = Some(i);
             }
@@ -259,10 +265,10 @@ impl App {
 
         if let Some(game) = games.get(self.browse.column).and_then(|s| self.game(*s).map(|g| (s.0, g))) {
             let y = eye.floor + height * 0.2;
-            painter.text(pos2(eye.center, y), Align2::CENTER_CENTER, &game.1.name, FontId::proportional(22.0), TEXT);
+            painter.text(pos2(eye.center, y), Align2::CENTER_CENTER, &game.1.name, title_font(21.0), look.text);
             let place = format!("{} van {}", self.browse.column + 1, games.len());
             let below = if mixed { format!("{}  ·  {place}", SYSTEMS[game.0].name) } else { place };
-            painter.text(pos2(eye.center, y + 24.0), Align2::CENTER_CENTER, below, FontId::proportional(15.0), MUTED);
+            painter.text(pos2(eye.center, y + 24.0), Align2::CENTER_CENTER, below, FontId::proportional(15.0), look.muted);
         }
         if response.clicked() {
             match under {

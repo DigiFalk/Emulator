@@ -1,4 +1,4 @@
-# Emulator
+# Holy Retro Grail (HRG)
 
 Eén programma voor al je eigen game-backups, bedoeld voor handhelds met Windows of Linux
 (eerste doel: Lenovo Legion Go). Je zet je games in een map per console; het programma herkent ze
@@ -12,9 +12,9 @@ emulators ("engines"), tot ze een eigen kern hebben.
 
 Elke bouw levert twee installers op, te vinden bij de laatste geslaagde run onder **Actions** op GitHub:
 
-- **Windows:** `Emulator-Windows` bevat `Emulator-installer.exe`. Geen beheerdersrechten nodig. De
+- **Windows:** `HolyRetroGrail-Windows` bevat `HolyRetroGrail-installer.exe`. Geen beheerdersrechten nodig. De
   installer is niet ondertekend, dus Windows waarschuwt de eerste keer.
-- **Linux (ook SteamOS en Bazzite):** `Emulator-Linux` bevat `Emulator-linux.tar.gz`. Pak uit en start
+- **Linux (ook SteamOS en Bazzite):** `HolyRetroGrail-Linux` bevat `HolyRetroGrail-linux.tar.gz`. Pak uit en start
   `emulator/install.sh`. Verwijderen kan met `install.sh --remove`.
 
 Games, saves en instellingen blijven bij bijwerken en verwijderen staan.
@@ -83,6 +83,12 @@ Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
 Onder **Instellingen > Switch: keys en firmware** kies je je eigen `prod.keys` en daarna je firmware, als
 zipbestand of als map met `.nca`-bestanden. Het programma controleert of ze bij elkaar passen en toont
 de versie. Alles blijft op je apparaat. De kern kan er nog geen commerciële games mee starten.
+
+## Uitstraling
+
+Wit marmer met goud of zwart marmer met goud; kies bij **Instellingen > Uitstraling**. Standaard volgt het
+programma de lichte of donkere stand van je apparaat. Het titellettertype is Cinzel (SIL Open Font License,
+`assets/Cinzel-OFL.txt`).
 
 ## Covers
 

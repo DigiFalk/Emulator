@@ -112,7 +112,7 @@ pub fn start_own(path: &Path, sd: PathBuf, wake: impl Fn() + Send + 'static) -> 
 fn write_report(name: &str, machine: &Machine, time: Duration, result: &Result<(), String>) -> io::Result<()> {
     let secs = time.as_secs_f64().max(0.001);
     let mut text = format!(
-        "Emulator {}\nProgramma: {name}\nTijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nBeelden: {} ({:.1}/s)\nUitkomst: {}\n",
+        "Holy Retro Grail {}\nProgramma: {name}\nTijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nBeelden: {} ({:.1}/s)\nUitkomst: {}\n",
         env!("CARGO_PKG_VERSION"),
         machine.instructions,
         machine.instructions as f64 / secs / 1e6,

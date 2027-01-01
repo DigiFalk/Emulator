@@ -1,6 +1,7 @@
 //! Het overzicht van alle games: rijen met tegels, met een filter per platform.
 
-use super::{App, BG, CARD, MUTED, TEXT, WARN};
+use super::look::DARK;
+use super::{title_font, App};
 use crate::engine;
 use crate::gamepad::Action;
 use crate::launch;
@@ -164,7 +165,7 @@ impl App {
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
             for (l, line) in lines.iter().enumerate() {
                 if let Some(title) = &line.title {
-                    ui.label(RichText::new(title).size(19.0).strong());
+                    ui.label(RichText::new(title).font(title_font(19.0)).color(self.look.title));
                 }
                 egui::ScrollArea::horizontal()
                     .id_salt(("rij", l))
@@ -190,24 +191,29 @@ impl App {
 
     /// Eén rij hoesjes tegelijk, met de namen van de rij erboven en eronder.
     fn carousel_view(&mut self, ui: &mut egui::Ui, lines: &[Line]) {
+        let look = self.look;
         self.scroll_to_selection = false;
         let now = self.browse.line;
         let mut go = None;
-        let mut row = |ui: &mut egui::Ui, i: Option<usize>, arrow: &str| {
+        let mut row = |ui: &mut egui::Ui, i: Option<usize>, arrow: f32| {
             let title = i.and_then(|i| lines.get(i)).and_then(|l| l.title.as_deref());
             // Ook zonder buur dezelfde hoogte, zodat de hoesjes niet verspringen.
-            let text = title.map_or(String::new(), |t| format!("{arrow}  {t}"));
-            let label = egui::Label::new(RichText::new(text).size(15.0).color(MUTED)).sense(Sense::click());
-            if ui.add_sized([ui.available_width(), 22.0], label).clicked() && title.is_some() {
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+            let Some(title) = title else { return };
+            let text = ui.painter().text(rect.center(), Align2::CENTER_CENTER, title, FontId::proportional(15.0), look.muted);
+            let (tip, base) = (arrow * 5.0, arrow * -4.0);
+            let points = [(-6.0, base), (6.0, base), (0.0, tip)].map(|(x, y)| text.left_center() + vec2(x - 16.0, y));
+            ui.painter().add(egui::Shape::convex_polygon(points.to_vec(), look.gold, Stroke::NONE));
+            if response.clicked() {
                 go = i;
             }
         };
-        row(ui, now.checked_sub(1), "⬆");
+        row(ui, now.checked_sub(1), -1.0);
         let title = lines[now].title.as_deref().unwrap_or_default();
-        ui.vertical_centered(|ui| ui.label(RichText::new(title).size(20.0).strong()));
+        ui.vertical_centered(|ui| ui.label(RichText::new(title).font(title_font(20.0)).color(look.title)));
         let space = ui.available_size() - vec2(0.0, 30.0);
         let start = ui.allocate_ui(space, |ui| self.carousel(ui, &lines[now].games, lines[now].mixed)).inner;
-        row(ui, Some(now + 1), "⬇");
+        row(ui, Some(now + 1), 1.0);
         if let Some(line) = go {
             (self.browse.line, self.browse.column) = (line, 0);
         } else if start {
@@ -217,6 +223,7 @@ impl App {
 
     /// Tekent één game; geeft aan of erop geklikt is.
     fn tile(&mut self, ui: &mut egui::Ui, spot: Spot, chosen: bool, label: bool) -> bool {
+        let look = self.look;
         let (rect, response) = ui.allocate_exact_size(TILE, Sense::click());
         if chosen && self.scroll_to_selection {
             response.scroll_to_me(Some(egui::Align::Center));
@@ -235,7 +242,7 @@ impl App {
         match cover {
             Some((id, size)) => {
                 // Vult de tegel; wat uitsteekt valt weg, behalve bij vierkante of liggende plaatjes.
-                painter.rect_filled(picture, round, CARD);
+                painter.rect_filled(picture, round, look.card);
                 let fill = size.y >= size.x * 1.15;
                 let ratio = COVER / size;
                 let scale = if fill { ratio.x.max(ratio.y) } else { ratio.x.min(ratio.y) };
@@ -245,7 +252,7 @@ impl App {
                 painter.image(id, Rect::from_center_size(picture.center(), shown), uv, Color32::WHITE);
             }
             None => {
-                painter.rect_filled(picture, round, accent.lerp_to_gamma(BG, 0.55));
+                painter.rect_filled(picture, round, accent.lerp_to_gamma(DARK.bg, 0.45));
                 let font = FontId::proportional(20.0);
                 let text = painter.layout(game.name.clone(), font, Color32::WHITE, COVER.x - 24.0);
                 let clip = painter.with_clip_rect(picture.shrink(10.0).intersect(ui.clip_rect()));
@@ -260,16 +267,17 @@ impl App {
             painter.galley(tag.min + vec2(6.0, 3.0), badge, Color32::WHITE);
         }
         if chosen || response.hovered() {
-            let color = if chosen { Color32::WHITE } else { MUTED };
+            let color = if chosen { look.gold } else { look.line };
             painter.rect_stroke(picture, round, Stroke::new(3.0, color), StrokeKind::Inside);
         }
         let below = Rect::from_min_max(pos2(rect.left(), picture.bottom()), rect.max);
         let name = painter.with_clip_rect(below.intersect(ui.clip_rect()));
-        name.text(below.left_center(), Align2::LEFT_CENTER, &game.name, FontId::proportional(15.0), if chosen { TEXT } else { MUTED });
+        name.text(below.left_center(), Align2::LEFT_CENTER, &game.name, FontId::proportional(15.0), if chosen { look.text } else { look.muted });
         response.clicked()
     }
 
     fn filter_bar(&mut self, ui: &mut egui::Ui) {
+        let look = self.look;
         let mut choice = None;
         egui::ScrollArea::horizontal()
             .id_salt("filter")
@@ -277,13 +285,14 @@ impl App {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Emulator").size(26.0).strong());
+                    ui.add(egui::Image::new(&self.decor.grail).fit_to_exact_size(vec2(36.0, 36.0)));
+                    ui.label(RichText::new(crate::NAME).font(title_font(25.0)).color(look.title));
                     ui.add_space(16.0);
                     for filter in std::iter::once(None).chain(self.platforms().into_iter().map(Some)) {
                         let on = filter == self.browse.filter;
                         let name = filter.map_or("Alles", |s| SYSTEMS[s].name);
-                        let text = RichText::new(name).color(if on { BG } else { TEXT });
-                        let button = ui.add(egui::Button::new(text).fill(if on { TEXT } else { CARD }).corner_radius(18));
+                        let text = RichText::new(name).color(if on { look.on_gold } else { look.text });
+                        let button = ui.add(egui::Button::new(text).fill(if on { look.gold } else { look.card }).corner_radius(18));
                         if on && self.scroll_to_selection {
                             button.scroll_to_me(None);
                         }
@@ -300,6 +309,7 @@ impl App {
 
     /// Wat er gebeurt als je de gekozen game start.
     fn details(&mut self, ui: &mut egui::Ui) {
+        let look = self.look;
         ui.add_space(8.0);
         // Vaste hoogte, zodat de tegels niet verspringen tijdens het bladeren.
         let area = vec2(ui.available_width(), 84.0);
@@ -324,22 +334,23 @@ impl App {
                     info += &format!("  ·  {} gecomprimeerde bestanden (.nsz/.xcz) overgeslagen", shelf.compressed);
                 }
             }
-            ui.add(egui::Label::new(RichText::new(info).color(MUTED)).truncate());
+            ui.add(egui::Label::new(RichText::new(info).color(look.muted)).truncate());
             if let Some(problem) = problem {
                 let line = problem.replace('\n', " ");
-                ui.add(egui::Label::new(RichText::new(line).color(WARN)).truncate());
+                ui.add(egui::Label::new(RichText::new(line).color(look.warn)).truncate());
             }
         });
         ui.add_space(4.0);
     }
 
     fn empty_view(&mut self, ui: &mut egui::Ui) {
+        let look = self.look;
         ui.add_space(ui.available_height() * 0.25);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(if self.scan.is_some() { "Games zoeken…" } else { "Nog geen games" }).size(24.0).strong());
-            ui.label(RichText::new("Zet je eigen back-ups in de map van de juiste console en kies Vernieuwen:").color(MUTED));
+            ui.label(RichText::new("Zet je eigen back-ups in de map van de juiste console en kies Vernieuwen:").color(look.muted));
             ui.label(self.config.games_dir().display().to_string());
-            ui.label(RichText::new("Een andere schijf, netwerkmap of cloudmap voeg je toe bij Instellingen.").color(MUTED));
+            ui.label(RichText::new("Een andere schijf, netwerkmap of cloudmap voeg je toe bij Instellingen.").color(look.muted));
             ui.add_space(10.0);
             if ui.button("Vernieuwen").clicked() {
                 self.rescan(&ui.ctx().clone());

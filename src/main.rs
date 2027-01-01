@@ -19,7 +19,7 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             // Op Windows is er geen console om de fout in te lezen.
             #[cfg(windows)]
-            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Emulator").set_description(&e).show();
+            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(emulator::NAME).set_description(&e).show();
             ExitCode::FAILURE
         }
     }
@@ -52,7 +52,7 @@ fn run() -> Result<(), String> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Emulator")
+            .with_title(emulator::NAME)
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).map_err(|e| e.to_string())?)
             .with_app_id("digifalk-emulator")
             .with_inner_size([1280.0, 800.0])
@@ -61,7 +61,7 @@ fn run() -> Result<(), String> {
             .with_fullscreen(config.fullscreen && !windowed),
         ..Default::default()
     };
-    eframe::run_native("Emulator", options, Box::new(|cc| Ok(Box::new(App::new(cc, config, config_path)))))
+    eframe::run_native(emulator::NAME, options, Box::new(|cc| Ok(Box::new(App::new(cc, config, config_path)))))
         .map_err(|e| e.to_string())
 }
 

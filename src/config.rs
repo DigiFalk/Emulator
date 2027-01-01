@@ -27,6 +27,7 @@ pub struct Config {
     /// Map met daarin `games/`, `bios/` en `engines/`.
     pub root: PathBuf,
     pub fullscreen: bool,
+    pub look: LookChoice,
     /// Hoeveel GB aan gekopieerde games we bewaren.
     pub cache_gb: u64,
     /// Games als 3D-hoesjes op een rij in plaats van tegels.
@@ -45,12 +46,47 @@ pub struct Config {
     pub game_engine: BTreeMap<String, String>,
 }
 
+/// Licht of donker marmer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LookChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl LookChoice {
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "zoals het apparaat",
+            Self::Light => "licht: wit marmer met goud",
+            Self::Dark => "donker: zwart marmer met goud",
+        }
+    }
+    pub fn preference(self) -> eframe::egui::ThemePreference {
+        match self {
+            Self::System => eframe::egui::ThemePreference::System,
+            Self::Light => eframe::egui::ThemePreference::Light,
+            Self::Dark => eframe::egui::ThemePreference::Dark,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         Self {
             root: home.join("Emulator"),
             fullscreen: true,
+            look: LookChoice::System,
             cache_gb: 50,
             carousel: true,
             online_covers: true,

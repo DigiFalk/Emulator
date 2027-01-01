@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installeert Emulator voor de huidige gebruiker. Geen root nodig, dus ook goed op SteamOS en Bazzite.
+# Installeert Holy Retro Grail voor de huidige gebruiker. Geen root nodig, dus ook goed op SteamOS en Bazzite.
 #   ./install.sh             installeren of bijwerken
 #   ./install.sh --remove    verwijderen (games, saves en instellingen blijven staan)
 set -e
@@ -12,7 +12,7 @@ entry=$data/applications/digifalk-emulator.desktop
 
 if [ "$1" = "--remove" ]; then
   rm -f "$program" "$icon" "$entry"
-  echo "Emulator is verwijderd. Je games, saves en instellingen staan er nog."
+  echo "Holy Retro Grail is verwijderd. Je games, saves en instellingen staan er nog."
   exit
 fi
 
@@ -25,7 +25,7 @@ cp "$here/icon.png" "$icon"
 cat > "$entry" <<END
 [Desktop Entry]
 Type=Application
-Name=Emulator
+Name=Holy Retro Grail
 Comment=Eén programma voor al je game-backups
 Exec="$program"
 Icon=$icon
@@ -39,5 +39,5 @@ if missing=$(ldd "$program" 2> /dev/null | grep "not found"); then
   echo "Let op, op dit systeem ontbreekt nog:"
   echo "$missing"
 fi
-echo "Klaar. Emulator staat in je programmalijst."
-echo "In Steam (ook voor de spelmodus): Games > Niet-Steam-game toevoegen > Emulator."
+echo "Klaar. Holy Retro Grail staat in je programmalijst."
+echo "In Steam (ook voor de spelmodus): Games > Niet-Steam-game toevoegen > Holy Retro Grail."

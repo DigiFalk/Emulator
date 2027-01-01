@@ -6,17 +6,17 @@
 
 [Setup]
 AppId={{6E0B7B0C-52C5-4C1B-9E0F-3B1D7C9A41D2}
-AppName=Emulator
+AppName=Holy Retro Grail
 AppVersion={#AppVersion}
 AppPublisher=DigiFalk
-DefaultDirName={localappdata}\Programs\Emulator
+DefaultDirName={localappdata}\Programs\Holy Retro Grail
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\target\installer
-OutputBaseFilename=Emulator-installer
+OutputBaseFilename=HolyRetroGrail-installer
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\icon.ico
 Compression=lzma2
@@ -36,11 +36,16 @@ Name: "desktop"; Description: "{cm:CreateDesktopIcon}"
 Source: "..\target\release\emulator.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; Snelkoppelingen van voor de naamswijziging.
+Type: files; Name: "{autoprograms}\Emulator.lnk"
+Type: files; Name: "{autodesktop}\Emulator.lnk"
+
 [Icons]
-Name: "{autoprograms}\Emulator"; Filename: "{app}\emulator.exe"; IconFilename: "{app}\icon.ico"
-Name: "{autodesktop}\Emulator"; Filename: "{app}\emulator.exe"; IconFilename: "{app}\icon.ico"; Tasks: desktop
+Name: "{autoprograms}\Holy Retro Grail"; Filename: "{app}\emulator.exe"; IconFilename: "{app}\icon.ico"
+Name: "{autodesktop}\Holy Retro Grail"; Filename: "{app}\emulator.exe"; IconFilename: "{app}\icon.ico"; Tasks: desktop
 
 [Run]
-Filename: "{app}\emulator.exe"; Description: "{cm:LaunchProgram,Emulator}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\emulator.exe"; Description: "{cm:LaunchProgram,Holy Retro Grail}"; Flags: nowait postinstall skipifsilent
 
 ; Games, BIOS, saves en instellingen staan buiten {app} en blijven bij verwijderen staan.

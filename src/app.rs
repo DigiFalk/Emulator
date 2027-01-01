@@ -1,5 +1,6 @@
 mod browse;
 mod carousel;
+mod look;
 mod settings;
 
 use crate::config::Config;
@@ -21,15 +22,10 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use browse::Browse;
+use look::{title_font, Decor, Look, DARK};
 use settings::Settings;
 use std::time::{Duration, Instant};
 
-const BG: Color32 = Color32::from_rgb(16, 18, 24);
-const SIDE: Color32 = Color32::from_rgb(22, 25, 33);
-const CARD: Color32 = Color32::from_rgb(30, 34, 44);
-const TEXT: Color32 = Color32::from_rgb(236, 239, 244);
-const MUTED: Color32 = Color32::from_rgb(158, 167, 184);
-const WARN: Color32 = Color32::from_rgb(255, 196, 87);
 
 struct Running {
     child: Child,
@@ -75,6 +71,8 @@ pub struct App {
     installed: Installed,
     browse: Browse,
     covers: Covers,
+    decor: Decor,
+    look: &'static Look,
     scroll_to_selection: bool,
     running: Option<Running>,
     session: Option<Own>,
@@ -88,13 +86,12 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config, config_path: PathBuf) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG;
-        visuals.override_text_color = Some(TEXT);
-        cc.egui_ctx.set_visuals(visuals);
+        let decor = Decor::new(&cc.egui_ctx);
+        cc.egui_ctx.set_theme(config.look.preference());
         cc.egui_ctx.all_styles_mut(|s| {
             s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(17.0));
             s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(17.0));
+            s.spacing.window_margin = egui::Margin::same(18);
             s.spacing.button_padding = vec2(14.0, 9.0);
         });
         let controllers = Arc::new(gamepad::Shared::default());
@@ -115,6 +112,8 @@ impl App {
             installed: Installed::new(),
             browse: Browse::default(),
             covers,
+            decor,
+            look: &DARK,
             scroll_to_selection: false,
             running: None,
             session: None,
@@ -385,9 +384,12 @@ impl App {
     }
 
     fn session_text(&mut self, ui: &mut egui::Ui) {
+        // Om een spel heen is het altijd zwart.
+        let look = &DARK;
+        *ui.visuals_mut() = look.visuals();
         let Some(own) = &self.session else { return };
         ui.label(RichText::new(&own.name).size(26.0).strong());
-        ui.label(RichText::new(&own.status).color(if own.session.is_some() { MUTED } else { WARN }));
+        ui.label(RichText::new(&own.status).color(if own.session.is_some() { look.muted } else { look.warn }));
         ui.add_space(10.0);
         let close = ui.button(if own.session.is_some() { "Stoppen (Select + Start)" } else { "Terug (B)" }).clicked();
         ui.add_space(10.0);
@@ -432,12 +434,13 @@ impl App {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
+        let look = self.look;
         ui.horizontal_centered(|ui| {
             let list = [("A", "Spelen"), ("X", "Andere engine"), ("Y", "Vernieuwen"), ("LB/RB", "Platform"), ("Select", "Instellingen"), ("Start", "Afsluiten")];
             let settings = [("A", "Kiezen"), ("B", "Terug")];
             for (key, text) in if self.settings.is_some() { &settings[..] } else { &list[..] } {
-                ui.label(RichText::new(*key).strong());
-                ui.label(RichText::new(*text).color(MUTED));
+                ui.label(RichText::new(*key).strong().color(look.title));
+                ui.label(RichText::new(*text).color(look.muted));
                 ui.add_space(12.0);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -452,13 +455,14 @@ impl App {
                     self.toggle_fullscreen(&ui.ctx().clone());
                 }
                 if self.scan.is_some() {
-                    ui.label(RichText::new("Zoeken…").color(MUTED));
+                    ui.label(RichText::new("Zoeken…").color(look.muted));
                 }
             });
         });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let look = self.look;
         if let Some(import) = &self.importing {
             let (done, total) = (import.done.load(Ordering::Relaxed) as f32, import.total.load(Ordering::Relaxed) as f32);
             egui::Modal::new(egui::Id::unique("import")).show(ctx, |ui| {
@@ -477,7 +481,7 @@ impl App {
             egui::Modal::new(egui::Id::unique("copy")).show(ctx, |ui| {
                 ui.set_width(480.0);
                 ui.label(RichText::new(format!("{} wordt klaargezet", game.name)).size(20.0));
-                ui.label(RichText::new("Dat hoeft alleen de eerste keer; daarna start hij meteen.").color(MUTED));
+                ui.label(RichText::new("Dat hoeft alleen de eerste keer; daarna start hij meteen.").color(look.muted));
                 ui.add_space(8.0);
                 ui.add(egui::ProgressBar::new((done / total.max(1.0)) as f32).text(format!("{:.2} van {:.2} GB", done / GB, total / GB)));
                 ui.add_space(8.0);
@@ -553,6 +557,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.look = Look::of(ui.ctx().theme());
+        let look = self.look;
         if let Some(running) = &self.running {
             let text = format!("{} wordt gespeeld", running.name);
             egui::CentralPanel::default().show(ui, |ui| {
@@ -564,9 +570,10 @@ impl eframe::App for App {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| self.session_view(ui));
             return;
         }
-        let side = egui::Frame::new().fill(SIDE).inner_margin(12);
+        self.decor.paint(ui, look);
+        let side = egui::Frame::new().fill(look.side).inner_margin(12);
         egui::Panel::bottom("footer").exact_size(56.0).frame(side).show(ui, |ui| self.footer(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(16)).show(ui, |ui| match self.settings {
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(16)).show(ui, |ui| match self.settings {
             Some(_) => self.settings_view(ui),
             None => self.browse_view(ui),
         });

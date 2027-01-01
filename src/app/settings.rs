@@ -1,6 +1,6 @@
 //! Het instellingenmenu. Alles is met controller, toetsenbord en aanraking te bedienen.
 
-use super::{App, CARD, MUTED, WARN};
+use super::{title_font, App};
 use crate::config::{Config, Folder};
 use crate::firmware::Status;
 use crate::gamepad::{Action, BUTTONS};
@@ -77,6 +77,7 @@ impl Page {
 enum Row {
     Open(Page),
     Fullscreen,
+    Look,
     View,
     Covers,
     Root,
@@ -107,7 +108,7 @@ impl App {
 
     fn rows(&self, page: Page) -> Vec<Row> {
         match page {
-            Page::Main => vec![Row::Fullscreen, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
+            Page::Main => vec![Row::Fullscreen, Row::Look, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
             Page::Folders => {
                 let folders = (0..self.config.folders.len()).map(Row::Folder);
                 std::iter::once(Row::Root).chain(folders).chain([Row::AddFolder]).collect()
@@ -166,6 +167,11 @@ impl App {
                 }
             }
             Row::Fullscreen => self.toggle_fullscreen(ctx),
+            Row::Look => {
+                self.config.look = self.config.look.next();
+                ctx.set_theme(self.config.look.preference());
+                self.save();
+            }
             Row::View => {
                 let chosen = self.selected().map(|(_, g)| g.path);
                 self.config.carousel ^= true;
@@ -352,6 +358,7 @@ impl App {
         let (rows, help) = (self.rows(page), self.help(page));
         let Some(settings) = &mut self.settings else { return };
         settings.row = settings.row.min(rows.len().saturating_sub(1));
+        let look = self.look;
         let (selected, waiting) = (settings.row, settings.waiting);
         let info = self.controllers.active.lock().unwrap().clone();
         let codes = info.as_ref().map(|i| i.codes(self.config.buttons.get(&i.key)));
@@ -367,11 +374,11 @@ impl App {
         let (mut clicked, mut removed, mut close) = (None, None, false);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(page.title()).size(26.0).strong());
+            ui.label(RichText::new(page.title()).font(title_font(26.0)).color(look.title));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Terug (B)").clicked());
         });
         if !help.is_empty() {
-            ui.label(RichText::new(help).color(MUTED));
+            ui.label(RichText::new(help).color(look.muted));
         }
         ui.add_space(8.0);
         egui::ScrollArea::vertical().id_salt(page.title()).auto_shrink(false).show(ui, |ui| {
@@ -379,6 +386,7 @@ impl App {
                 let (title, value): (String, String) = match *row {
                     Row::Open(page) => (page.title().into(), "›".into()),
                     Row::Fullscreen => ("Beeld (F11)".into(), if full { "volledig scherm" } else { "venster met taakbalk" }.into()),
+                    Row::Look => ("Uitstraling".into(), self.config.look.name().into()),
                     Row::View => ("Weergave van games".into(), if self.config.carousel { "3D-hoesjes" } else { "tegels" }.into()),
                     Row::Covers => ("Covers van internet".into(), if self.config.online_covers { "aan" } else { "uit" }.into()),
                     Row::Root => ("Hoofdmap".into(), self.config.root.display().to_string()),
@@ -408,9 +416,12 @@ impl App {
                 };
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width() - 14.0, 44.0), Sense::click());
                 let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                painter.rect_filled(rect, CornerRadius::same(8), if response.hovered() { CARD.gamma_multiply(1.3) } else { CARD });
+                painter.rect_filled(rect, CornerRadius::same(8), look.card);
+                if response.hovered() && i != selected {
+                    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.5, look.line), egui::StrokeKind::Inside);
+                }
                 if i == selected {
-                    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(3.0, WARN), egui::StrokeKind::Inside);
+                    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(3.0, look.gold), egui::StrokeKind::Inside);
                 }
                 let mut right = rect.right_center() - vec2(14.0, 0.0);
                 if matches!(row, Row::Folder(_)) {
@@ -420,8 +431,8 @@ impl App {
                     }
                     right.x = button.left() - 14.0;
                 }
-                painter.text(rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(17.0), super::TEXT);
-                painter.text(right, Align2::RIGHT_CENTER, value, FontId::proportional(16.0), MUTED);
+                painter.text(rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(17.0), look.text);
+                painter.text(right, Align2::RIGHT_CENTER, value, FontId::proportional(16.0), look.muted);
                 if i == selected && self.scroll_to_selection {
                     response.scroll_to_me(Some(Align::Center));
                 }

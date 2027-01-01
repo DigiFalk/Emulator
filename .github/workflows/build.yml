@@ -9,8 +9,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, file: target/installer/Emulator-installer.exe, name: Emulator-Windows }
-          - { os: ubuntu-22.04, file: target/installer/Emulator-linux.tar.gz, name: Emulator-Linux }
+          - { os: windows-latest, file: target/installer/HolyRetroGrail-installer.exe, name: HolyRetroGrail-Windows }
+          - { os: ubuntu-22.04, file: target/installer/HolyRetroGrail-linux.tar.gz, name: HolyRetroGrail-Linux }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,8 +35,8 @@ jobs:
           & $iscc "/DAppVersion=$version" installer\windows.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Proef: installeren, draaien, verwijderen.
-          Start-Process target\installer\Emulator-installer.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
-          $app = "$env:LOCALAPPDATA\Programs\Emulator"
+          Start-Process target\installer\HolyRetroGrail-installer.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $app = "$env:LOCALAPPDATA\Programs\Holy Retro Grail"
           $run = Start-Process "$app\emulator.exe" -ArgumentList '--list' -Wait -PassThru
           if ($run.ExitCode) { throw "programma start niet: $($run.ExitCode)" }
           Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
@@ -46,7 +46,7 @@ jobs:
         run: |
           mkdir -p target/installer/emulator
           cp target/release/emulator installer/install.sh assets/icon.png target/installer/emulator/
-          tar -C target/installer -czf target/installer/Emulator-linux.tar.gz emulator
+          tar -C target/installer -czf target/installer/HolyRetroGrail-linux.tar.gz emulator
           export HOME=$(mktemp -d)
           target/installer/emulator/install.sh
           "$HOME/.local/bin/digifalk-emulator" --list
