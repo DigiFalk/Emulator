@@ -84,8 +84,8 @@ impl Colors {
         Self((0..1u32 << 15).map(|c| {
             let [r, g, b] = [c & 31, c >> 5 & 31, c >> 10 & 31];
             if washed {
-                let mix = |v: u32| (v.min(960) >> 2) as u8;
-                [mix(r * 26 + g * 4 + b * 2) , mix(g * 24 + b * 8), mix(r * 6 + g * 4 + b * 22), 255].map(|v| if v == 240 { 255 } else { v })
+                let mix = |v: u32| (v.min(960) * 255 / 960) as u8;
+                [mix(r * 26 + g * 4 + b * 2), mix(g * 24 + b * 8), mix(r * 6 + g * 4 + b * 22), 255]
             } else {
                 let full = |v: u32| (v << 3 | v >> 2) as u8;
                 [full(r), full(g), full(b), 255]

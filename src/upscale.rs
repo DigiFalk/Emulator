@@ -56,8 +56,9 @@ vec3 blocks(vec2 pos) {
 void main() {
     size = textureSize(image, 0);
     vec2 pos = uv * vec2(size);
-    vec3 result = blocks(pos);
-    if (smooth_edges) {
+    if (!smooth_edges) {
+        color = vec4(blocks(pos), 1.0);
+    } else {
         base = ivec2(floor(pos));
         vec2 mid = fract(pos) - 0.5;
         turn_x = ivec2(1, 0);
@@ -68,15 +69,16 @@ void main() {
         // Elk van de vier hoeken, steeds gedraaid alsof het de hoek rechtsonder is.
         for (int k = 0; k < 4; k++) {
             vec2 q = vec2(dot(mid, vec2(turn_x)), dot(mid, vec2(turn_y))) + 0.5;
-            if (q.x + q.y > 0.9) {
-                vec3 b = near(0, -1), c = near(1, -1), d = near(-1, 0), f = near(1, 0), g = near(-1, 1), h = near(0, 1), i = near(1, 1);
+            vec3 f = near(1, 0), h = near(0, 1);
+            // In een vlak is er niets te snijden; dat scheelt de videochip het meeste werk.
+            if (q.x + q.y > 0.9 && !same(e, f) && !same(e, h)) {
+                vec3 b = near(0, -1), c = near(1, -1), d = near(-1, 0), g = near(-1, 1), i = near(1, 1);
                 vec3 f4 = near(2, 0), i4 = near(2, 1), h5 = near(0, 2), i5 = near(1, 2);
                 float along = diff(e, c) + diff(e, g) + diff(i, h5) + diff(i, f4) + 4.0 * diff(h, f);
                 float across = diff(h, d) + diff(h, i5) + diff(f, i4) + diff(f, b) + 4.0 * diff(e, i);
-                bool corner = !same(e, f) && !same(e, h) &&
-                    ((!same(f, b) && !same(f, c)) || (!same(h, d) && !same(h, g)) ||
-                     (same(e, i) && ((!same(f, f4) && !same(f, i4)) || (!same(h, h5) && !same(h, i5)))) ||
-                     same(e, g) || same(e, c));
+                bool corner = (!same(f, b) && !same(f, c)) || (!same(h, d) && !same(h, g)) ||
+                    (same(e, i) && ((!same(f, f4) && !same(f, i4)) || (!same(h, h5) && !same(h, i5)))) ||
+                    same(e, g) || same(e, c);
                 if (along < across && corner) {
                     float soft = 0.7 / min(scale.x, scale.y);
                     // Schuin onder 45 graden, en vlakke en steile lijnen.
@@ -95,9 +97,8 @@ void main() {
             turn_x = turn_y;
             turn_y = -old;
         }
-        result = mix(result, cut, best);
+        color = vec4(mix(e, cut, best), 1.0);
     }
-    color = vec4(result, 1.0);
 }";
 
 impl Shader {

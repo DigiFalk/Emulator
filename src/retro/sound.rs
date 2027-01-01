@@ -7,6 +7,7 @@
 use super::RATE;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// We spelen 60 beelden per seconde af, de console maakte er 59,73.
@@ -28,7 +29,12 @@ struct Queue {
 impl Queue {
     fn fill(&mut self, out: &mut [f32], channels: usize, target: usize) {
         self.bite = self.bite.max(out.len() / channels);
-        self.started |= self.samples.len() >= target;
+        let target = target.max(self.bite * 2);
+        if !self.started && self.samples.len() >= target {
+            // Geluidskaarten komen soms traag op gang; wat dan te veel klaarstaat is alleen vertraging.
+            self.samples.drain(..self.samples.len() - target);
+            self.started = true;
+        }
         for frame in out.chunks_mut(channels) {
             match if self.started { self.samples.pop_front() } else { None } {
                 Some(s) => self.last = s,
@@ -52,6 +58,7 @@ impl Queue {
 pub struct Sound {
     _stream: cpal::Stream,
     queue: Arc<Mutex<Queue>>,
+    lost: Arc<AtomicBool>,
     resampler: Resampler,
 }
 
@@ -61,17 +68,24 @@ impl Sound {
         let config = device.default_output_config().map_err(|e| e.to_string())?.config();
         let (rate, channels) = (config.sample_rate, config.channels as usize);
         let queue: Arc<Mutex<Queue>> = Arc::default();
+        let lost = Arc::new(AtomicBool::new(false));
+        let gone = lost.clone();
         let (shared, target) = (queue.clone(), (rate as f64 * STOCK) as usize);
         let stream = device
             .build_output_stream(
                 config,
                 move |out: &mut [f32], _| shared.lock().unwrap().fill(out, channels.max(1), target),
-                |e| eprintln!("Geluid: {e}"),
+                move |e| {
+                    use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+                    if !matches!(e.kind(), DeviceChanged | RealtimeDenied | Xrun) && !gone.swap(true, Ordering::Relaxed) {
+                        eprintln!("Geluid: {e}");
+                    }
+                },
                 None,
             )
             .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { _stream: stream, queue, resampler: Resampler::new(rate, volume) })
+        Ok(Self { _stream: stream, queue, lost, resampler: Resampler::new(rate, volume) })
     }
 
     pub fn push(&mut self, samples: &[[f32; 2]]) {
@@ -82,6 +96,11 @@ impl Sound {
         }
         let waiting = queue.samples.len();
         self.resampler.run(samples, waiting, target, &mut queue.samples);
+    }
+
+    /// Het apparaat is weg, bijvoorbeeld omdat de koptelefoon eruit ging.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     pub fn gaps(&self) -> u32 {

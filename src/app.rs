@@ -639,6 +639,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Ook wie het venster midden in een spel sluit houdt zijn opgeslagen voortgang.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.close_session();
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.poll_measure();

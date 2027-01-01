@@ -5,8 +5,9 @@ Eén programma voor al je eigen game-backups, bedoeld voor handhelds met Windows
 en kiest zelf wat nodig is.
 
 **Stand van zaken:** voor Switch bouwen we een eigen kern, vanaf nul. Die draait nu eenvoudige
-zelfgemaakte programma's (`.nro`) met beeld en knoppen, **nog geen commerciële games**. De andere consoles gebruiken voorlopig losse
-emulators ("engines"), tot ze een eigen kern hebben.
+zelfgemaakte programma's (`.nro`) met beeld en knoppen, **nog geen commerciële games**. Game Boy, Game Boy
+Color en Game Boy Advance hebben ook een eigen kern, met geluid en opgeslagen spellen. De andere consoles
+gebruiken voorlopig losse emulators ("engines"), tot ze een eigen kern hebben.
 
 ## Installeren
 
@@ -50,6 +51,22 @@ testbestanden komen uit `tests/nx/build.py`; het homebrew-programma `demo.nro` u
 cargo run --release --example nxrun -- tests/nx/data/program-O2.nro
 ```
 
+## De eigen Game Boy-kernen (`src/retro`)
+
+Zet je backups (`.gb`, `.gbc`, `.gba`, ook in een `.zip`) in `games/gb` of `games/gba`. Er is geen BIOS of
+ander bestand nodig. Ze lopen op hun eigen tempo van 60 beelden per seconde, los van de instelling voor Switch.
+
+- **Opslaan** gaat vanzelf, naar `saves/<console>/<naam van de game>.sav`. Staat daar nog niets, dan begint het
+  programma met een `.sav` of `.srm` naast de game. Die laat het zelf ongemoeid.
+- **Opschalen** staat standaard aan: het beeld vult het scherm in de juiste verhouding en schuine randen worden
+  glad getrokken. Uitzetten kan bij **Instellingen > Opschalen**; dan zie je de originele beeldpunten.
+- **Geluid** zet je zachter of uit bij **Instellingen > Geluid**.
+- **Nog niet:** linkkabel, en cassettes met een zonne-, kantel- of trilsensor.
+
+De kernen halen de testprogramma's van Julian Smolka (processor, geheugen, opslag) en Matt Currie (beeld, per
+beeldpunt gelijk aan het echte apparaat); die staan met hun MIT-licentie in `tests/retro`. Een spel draaien
+zonder venster: `cargo run --release --example retrorun -- <spel> <aantal beelden> uit.ppm`.
+
 ## Mappen
 
 Bij de eerste start wordt `Emulator` in je gebruikersmap gemaakt. Met **Map kiezen** neem je een
@@ -60,6 +77,7 @@ Emulator/
   games/switch/      .nsp .xci .nro   (submappen mogen)
   games/ps1/ ...     één map per console
   bios/              BIOS voor RetroArch-consoles
+  saves/             opgeslagen spellen van onze eigen kernen
   engines/           losse emulators voor de andere consoles
   switch/            eigen keys (keys/prod.keys) en firmware (firmware/)
   switch-sd/         de geheugenkaart voor Switch-homebrew
@@ -131,7 +149,7 @@ voor controllers wordt dat per type onthouden.
 
 In een Switch-programma zijn alle knoppen voor het spel. **Select + Start** (of Escape) brengt je terug
 naar de lijst. Standaardtoetsen: X, Z, S, A = A, B, X, Y; Q, W = L, R; 1, 2 = ZL, ZR; Enter = plus;
-Backspace = min.
+Backspace = min. Voor de Game Boys is plus Start en min Select.
 
 ## Instellingen
 
@@ -157,7 +175,7 @@ args = ["-f", "-g", "{rom}"]
 
 ## Zelf bouwen
 
-Nodig: Rust, en op Linux `libudev-dev` en `pkg-config`.
+Nodig: Rust, en op Linux `libudev-dev`, `libasound2-dev` en `pkg-config`.
 
 ```bash
 cargo test && cargo build --release

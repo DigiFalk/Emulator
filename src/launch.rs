@@ -261,6 +261,7 @@ fn play_retro<F: Fn()>(core: &mut dyn retro::Core, file: &SaveFile, volume: u32,
     use nx::Host;
     // Zonder geluidsapparaat speelt het spel gewoon stil door.
     let mut sound = if volume > 0 { Sound::open(volume) } else { Err("uit".into()) };
+    let mut reopen = false;
     let colors = retro::Colors::new(core.washed());
     let (width, height) = core.size();
     let (mut samples, mut unsaved, mut quiet) = (Vec::new(), None, 0);
@@ -274,6 +275,14 @@ fn play_retro<F: Fn()>(core: &mut dyn retro::Core, file: &SaveFile, volume: u32,
         core.take_sound(&mut samples);
         if let Ok(sound) = &mut sound {
             sound.push(&samples);
+        }
+        if report.frames.is_multiple_of(RETRO_FPS as u64) && sound.as_ref().is_ok_and(Sound::lost) {
+            reopen = true;
+            sound = Err("apparaat verdwenen".into());
+        }
+        if reopen && report.frames.is_multiple_of(2 * RETRO_FPS as u64) {
+            sound = Sound::open(volume);
+            reopen = sound.is_err();
         }
         link.frame(Frame { width, height, pixels: colors.convert(core.screen()) });
         report.slowest = report.slowest.max(begin.elapsed());
