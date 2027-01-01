@@ -29,6 +29,10 @@ pub struct Config {
     pub fullscreen: bool,
     /// Hoeveel GB aan gekopieerde games we bewaren.
     pub cache_gb: u64,
+    /// Covers ophalen van internet.
+    pub online_covers: bool,
+    /// Laatst gespeelde games, nieuwste eerst.
+    pub recent: Vec<PathBuf>,
     pub folders: Vec<Folder>,
     /// Eigen knopindeling per controller.
     pub buttons: crate::gamepad::Layouts,
@@ -46,7 +50,9 @@ impl Default for Config {
             root: home.join("Emulator"),
             fullscreen: true,
             cache_gb: 50,
+            online_covers: true,
             folders: Vec::new(),
+            recent: Vec::new(),
             buttons: BTreeMap::new(),
             keyboard: BTreeMap::new(),
             engines: BTreeMap::new(),
@@ -90,6 +96,13 @@ impl Config {
     /// Kopieën van games uit het netwerk en de cloud; altijd op de eigen schijf.
     pub fn cache_dir() -> PathBuf {
         dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("digifalk-emulator").join("games")
+    }
+    /// Eigen plaatjes: `covers/<console>/<bestandsnaam van de game>.png`.
+    pub fn covers_dir(&self) -> PathBuf {
+        self.root.join("covers")
+    }
+    pub fn covers_cache_dir() -> PathBuf {
+        Self::cache_dir().with_file_name("covers")
     }
     pub fn bios_dir(&self) -> PathBuf {
         self.root.join("bios")

@@ -20,6 +20,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # Hangt af van andere websites, dus een storing daar houdt de bouw niet tegen.
+      - name: Covers downloaden
+        continue-on-error: true
+        run: cargo test --locked --lib online_ -- --ignored
       - run: cargo build --release --locked
       - name: Installer (Windows)
         if: runner.os == 'Windows'

@@ -28,15 +28,17 @@ pub type Shelves = BTreeMap<&'static str, Shelf>;
 
 /// Doorzoekt één map: met submappen per console, of zelf de map van één console ("D:\\Switch").
 pub fn scan_folder(folder: &Folder) -> Shelves {
-    let mut shelves = scan(&folder.path);
-    if shelves.is_empty() {
-        let name = folder.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if let Some(system) = systems::from_folder(&name) {
+    let name = folder.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut shelves = match systems::from_folder(&name) {
+        Some(system) => {
             let mut files = Vec::new();
             walk(&folder.path, MAX_DEPTH, &mut files);
+            let mut shelves = Shelves::new();
             add_files(system, files, shelves.entry(system.id).or_default());
+            shelves
         }
-    }
+        None => scan(&folder.path),
+    };
     let copy_first = folder.copy_first.unwrap_or_else(|| storage::is_remote(&folder.path));
     shelves.values_mut().flat_map(|s| &mut s.games).for_each(|g| g.copy_first = copy_first);
     sort(&mut shelves);
@@ -71,11 +73,24 @@ fn sort(shelves: &mut Shelves) {
 
 fn scan(games_dir: &Path) -> Shelves {
     let mut shelves = Shelves::new();
+    let mut loose = Vec::new();
     for entry in std::fs::read_dir(games_dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            loose.push(entry.path());
+            continue;
+        }
         if let Some(system) = systems::from_folder(&entry.file_name().to_string_lossy()) {
             let mut files = Vec::new();
             walk(&entry.path(), MAX_DEPTH, &mut files);
             add_files(system, files, shelves.entry(system.id).or_default());
+        }
+    }
+    // Losse bestanden horen bij een console als maar één console dat soort bestand kent.
+    for path in loose.into_iter().filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))) {
+        let ext = extension(&path);
+        let mut owners = systems::SYSTEMS.iter().filter(|s| s.extensions.contains(&ext.as_str()));
+        if let (Some(system), None) = (owners.next(), owners.next()) {
+            add_files(system, vec![path], shelves.entry(system.id).or_default());
         }
     }
     shelves
@@ -192,6 +207,9 @@ mod tests {
         put("ps1/Game (Disc 1).bin", "");
         put("ps1/Game (Disc 2).cue", "");
         put("onbekend/x.nsp", "");
+        put("Los spel.gba", "");
+        put("onduidelijk.iso", "");
+        put(".verborgen.gba", "");
 
         let shelves = scan_folder(&Folder { path: tmp.path().into(), copy_first: Some(true) });
         assert!(shelves["switch"].games.iter().all(|g| g.copy_first));
@@ -199,7 +217,7 @@ mod tests {
         assert_eq!(switch.games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["alpha", "Beta"]);
         assert_eq!((switch.addons.len(), switch.compressed), (2, 1));
         assert_eq!(shelves["ps1"].games.len(), 1);
-        assert_eq!(shelves.len(), 2);
+        assert_eq!((shelves.len(), shelves["gba"].games.len()), (3, 1));
 
         // Een extra map die zelf van één console is, en die dubbel gevonden wordt.
         let single = || scan_folder(&Folder { path: tmp.path().join("Nintendo Switch"), copy_first: None });

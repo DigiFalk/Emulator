@@ -69,6 +69,10 @@ eerste start naar de eigen schijf gekopieerd, zodat het spel daar niet op hoeft 
 50 GB aan kopieën (`cache_gb`); de langst niet gespeelde gaan het eerst weg. Inloggen bij een
 clouddienst doet het programma niet zelf: de app van die dienst moet de map tonen.
 
+Alle games staan in één overzicht met tegels, met bovenaan een filter per platform. Het programma kiest
+zelf de kern of emulator die bij de game hoort. Losse bestanden direct in `games/` worden ook herkend
+als maar één console dat soort bestand gebruikt.
+
 Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
 
 ## Keys en firmware van je Switch
@@ -77,12 +81,25 @@ Onder **Instellingen > Switch: keys en firmware** kies je je eigen `prod.keys` e
 zipbestand of als map met `.nca`-bestanden. Het programma controleert of ze bij elkaar passen en toont
 de versie. Alles blijft op je apparaat. De kern kan er nog geen commerciële games mee starten.
 
+## Covers
+
+Het programma zoekt in deze volgorde:
+
+1. een eigen plaatje met dezelfde naam als de game, ernaast of in `covers/<console>/` (.png, .jpg, .webp);
+2. bij Switch het pictogram dat in de game zelf zit (voor .nsp en .xci zijn je eigen keys nodig);
+3. internet: [GameTDB](https://www.gametdb.com) voor Wii, GameCube en DS op spelcode, en de
+   [verzameling van libretro](https://github.com/libretro-thumbnails/libretro-thumbnails) op naam.
+
+Covers van internet worden één keer opgehaald en bewaard op je apparaat; ze zitten niet in dit project en
+de rechten liggen bij de uitgevers. Die diensten zien welke covers je ophaalt. Uitzetten kan bij
+**Instellingen > Covers van internet**.
+
 ## Bediening
 
 | Controller | Toetsenbord | |
 |---|---|---|
 | D-pad / linkerstick | pijltjes | kiezen |
-| LB / RB | PageUp / PageDown | andere console |
+| LB / RB | PageUp / PageDown | ander platform |
 | A | Enter | spelen |
 | B | Backspace | terug |
 | X | E | andere engine voor deze game |

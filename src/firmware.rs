@@ -40,7 +40,7 @@ impl Store {
         self.dir.join("firmware")
     }
 
-    fn keys(&self) -> Result<Keys, String> {
+    pub fn keys(&self) -> Result<Keys, String> {
         read_keys(&self.keys_file()).map_err(|e| if self.keys_file().exists() { e } else { "nog niet toegevoegd".into() })
     }
 

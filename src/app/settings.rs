@@ -77,6 +77,7 @@ impl Page {
 enum Row {
     Open(Page),
     Fullscreen,
+    Covers,
     Root,
     Folder(usize),
     AddFolder,
@@ -105,7 +106,7 @@ impl App {
 
     fn rows(&self, page: Page) -> Vec<Row> {
         match page {
-            Page::Main => vec![Row::Fullscreen, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
+            Page::Main => vec![Row::Fullscreen, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
             Page::Folders => {
                 let folders = (0..self.config.folders.len()).map(Row::Folder);
                 std::iter::once(Row::Root).chain(folders).chain([Row::AddFolder]).collect()
@@ -164,6 +165,12 @@ impl App {
                 }
             }
             Row::Fullscreen => self.toggle_fullscreen(ctx),
+            Row::Covers => {
+                self.config.online_covers ^= true;
+                self.covers.online.store(self.config.online_covers, Ordering::Relaxed);
+                self.covers.retry();
+                self.save();
+            }
             Row::Root => self.pick_root(ctx),
             Row::Folder(i) => {
                 let copy = &mut self.config.folders[i].copy_first;
@@ -365,6 +372,7 @@ impl App {
                 let (title, value): (String, String) = match *row {
                     Row::Open(page) => (page.title().into(), "›".into()),
                     Row::Fullscreen => ("Beeld (F11)".into(), if full { "volledig scherm" } else { "venster met taakbalk" }.into()),
+                    Row::Covers => ("Covers van internet".into(), if self.config.online_covers { "aan" } else { "uit" }.into()),
                     Row::Root => ("Hoofdmap".into(), self.config.root.display().to_string()),
                     Row::Folder(f) => {
                         let folder = &self.config.folders[f];

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 pub enum Action {
     Up,
     Down,
+    Left,
+    Right,
     PrevSystem,
     NextSystem,
     Accept,
@@ -109,7 +111,7 @@ pub fn listen(shared: Arc<Shared>, wake: impl Fn() + Send + 'static) -> Receiver
         *shared.active.lock().unwrap() = gilrs.gamepads().next().map(|(_, pad)| info(pad));
         wake();
         let mut held: Option<(Action, Instant)> = None;
-        let mut stick = 0i8;
+        let (mut stick, mut at) = (None, [0.0f32; 2]);
         loop {
             let timeout = held.map(|(_, at)| at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
             let event = gilrs.next_event_blocking(Some(timeout.unwrap_or(Duration::from_secs(60))));
@@ -131,19 +133,14 @@ pub fn listen(shared: Arc<Shared>, wake: impl Fn() + Send + 'static) -> Receiver
                     action = Some(Action::Captured(code.into_u32()));
                 }
                 Some(EventType::ButtonPressed(button, _)) => action = map(button),
-                Some(EventType::ButtonReleased(Button::DPadUp | Button::DPadDown, _) | EventType::Disconnected) => held = None,
-                Some(EventType::AxisChanged(Axis::LeftStickY, value, _)) => {
-                    // Verschillende drempels voor in en uit, tegen trillen rond het midden.
-                    let limit = if stick == 0 { 0.6 } else { 0.4 };
-                    let now = if value > limit { 1 } else if value < -limit { -1 } else { 0 };
+                Some(EventType::ButtonReleased(Button::DPadUp | Button::DPadDown | Button::DPadLeft | Button::DPadRight, _) | EventType::Disconnected) => held = None,
+                Some(EventType::AxisChanged(axis @ (Axis::LeftStickX | Axis::LeftStickY), value, _)) => {
+                    at[(axis == Axis::LeftStickY) as usize] = value;
+                    let now = direction(at, stick);
                     if now != stick {
                         stick = now;
                         held = None;
-                        action = match now {
-                            1 => Some(Action::Up),
-                            -1 => Some(Action::Down),
-                            _ => None,
-                        };
+                        action = now;
                     }
                 }
                 _ => {}
@@ -154,7 +151,7 @@ pub fn listen(shared: Arc<Shared>, wake: impl Fn() + Send + 'static) -> Receiver
             }
             let now = Instant::now();
             if let Some(a) = action {
-                held = matches!(a, Action::Up | Action::Down).then_some((a, now + Duration::from_millis(400)));
+                held = matches!(a, Action::Up | Action::Down | Action::Left | Action::Right).then_some((a, now + Duration::from_millis(400)));
             } else if let Some((a, at)) = held.filter(|(_, at)| *at <= now) {
                 action = Some(a);
                 held = Some((a, at.max(now) + Duration::from_millis(90)));
@@ -195,12 +192,28 @@ fn read_all(gilrs: &Gilrs, layouts: &Layouts) -> Pad {
     all
 }
 
+/// Richting van de stick in het menu. Loslaten vraagt minder uitslag dan indrukken, tegen trillen.
+fn direction([x, y]: [f32; 2], now: Option<Action>) -> Option<Action> {
+    let limit = if now.is_none() { 0.6 } else { 0.4 };
+    if x.abs().max(y.abs()) <= limit {
+        return None;
+    }
+    Some(match (x.abs() > y.abs(), x > 0.0, y > 0.0) {
+        (true, true, _) => Action::Right,
+        (true, false, _) => Action::Left,
+        (false, _, true) => Action::Up,
+        (false, _, false) => Action::Down,
+    })
+}
+
 fn map(button: Button) -> Option<Action> {
     Some(match button {
         Button::DPadUp => Action::Up,
         Button::DPadDown => Action::Down,
-        Button::DPadLeft | Button::LeftTrigger => Action::PrevSystem,
-        Button::DPadRight | Button::RightTrigger => Action::NextSystem,
+        Button::DPadLeft => Action::Left,
+        Button::DPadRight => Action::Right,
+        Button::LeftTrigger => Action::PrevSystem,
+        Button::RightTrigger => Action::NextSystem,
         Button::South => Action::Accept,
         Button::East => Action::Back,
         Button::North => Action::Rescan,
@@ -214,6 +227,15 @@ fn map(button: Button) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stick_directions() {
+        assert_eq!(direction([0.5, 0.0], None), None);
+        assert_eq!(direction([0.5, 0.1], Some(Action::Right)), Some(Action::Right));
+        assert_eq!(direction([-0.7, 0.3], None), Some(Action::Left));
+        assert_eq!(direction([0.2, -0.9], None), Some(Action::Down));
+        assert_eq!(direction([0.2, 0.9], None), Some(Action::Up));
+    }
 
     #[test]
     fn remapping_swaps_and_forgets_defaults() {

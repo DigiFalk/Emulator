@@ -158,8 +158,8 @@ impl<F: Read + Seek> Nca<F> {
         Ok(key)
     }
 
-    /// Leest een bestand uit de hoofdmap van het eerste RomFS-deel.
-    pub fn romfs_file(&mut self, keys: &Keys, name: &str) -> Result<Vec<u8>, Error> {
+    /// Leest het eerste bestand uit het eerste RomFS-deel waarvan de naam voldoet.
+    pub fn romfs_file(&mut self, keys: &Keys, wanted: impl Fn(&str) -> bool) -> Result<Vec<u8>, Error> {
         let fs: Vec<u8> = self.header[0x400..0x600].to_vec();
         if Sha256::digest(&fs)[..] != self.header[0x280..0x2A0] {
             return Err(Error::Damaged);
@@ -200,7 +200,8 @@ impl<F: Read + Seek> Nca<F> {
         let mut at = 0;
         while at < table.len() {
             let length = u32_at(&table, at + 0x1C)? as usize;
-            if table.get(at + 0x20..at + 0x20 + length).ok_or(Error::Damaged)? == name.as_bytes() {
+            let name = table.get(at + 0x20..at + 0x20 + length).ok_or(Error::Damaged)?;
+            if std::str::from_utf8(name).is_ok_and(&wanted) {
                 let offset = u64_at(&head, 0x48)?.checked_add(u64_at(&table, at + 8)?).ok_or(Error::Damaged)?;
                 return read(offset, u64_at(&table, at + 0x10)?);
             }
@@ -208,6 +209,86 @@ impl<F: Read + Seek> Nca<F> {
         }
         Err(Error::Damaged)
     }
+}
+
+/// Een stuk van een groter bestand, alsof het een los bestand is.
+struct Part<'a, F> {
+    file: &'a mut F,
+    start: u64,
+    size: u64,
+    at: u64,
+}
+
+impl<F: Read + Seek> Read for Part<'_, F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = self.size.saturating_sub(self.at).min(buffer.len() as u64) as usize;
+        self.file.seek(SeekFrom::Start(self.start.checked_add(self.at).ok_or(io::ErrorKind::InvalidInput)?))?;
+        let n = self.file.read(&mut buffer[..left])?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl<F: Read + Seek> Seek for Part<'_, F> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let SeekFrom::Start(at) = to else { return Err(io::ErrorKind::Unsupported.into()) };
+        self.at = at;
+        Ok(at)
+    }
+}
+
+/// Inhoud van een NSP (PFS0) of een deel van een XCI (HFS0): naam, plek en grootte.
+fn listing(file: &mut (impl Read + Seek), base: u64) -> Result<Vec<(String, u64, u64)>, Error> {
+    let mut head = [0; 0x10];
+    file.seek(SeekFrom::Start(base))?;
+    file.read_exact(&mut head)?;
+    let entry = match &head[..4] {
+        b"PFS0" => 0x18,
+        b"HFS0" => 0x40,
+        _ => return Err(Error::Unreadable),
+    };
+    let (count, names) = (u32_at(&head, 4)? as usize, u32_at(&head, 8)? as usize);
+    if count > 0x4000 || names > 1 << 20 {
+        return Err(Error::Damaged);
+    }
+    let mut table = vec![0; count * entry + names];
+    file.read_exact(&mut table)?;
+    let (entries, names) = table.split_at(count * entry);
+    let data = base + 0x10 + table.len() as u64;
+    let one = |e: &[u8]| {
+        let name = names.get(u32_at(e, 0x10)? as usize..).ok_or(Error::Damaged)?;
+        let name = name.split(|b| *b == 0).next().unwrap_or_default();
+        let at = data.checked_add(u64_at(e, 0)?).ok_or(Error::Damaged)?;
+        Ok((String::from_utf8_lossy(name).into_owned(), at, u64_at(e, 8)?))
+    };
+    entries.chunks(entry).map(one).collect()
+}
+
+/// Het pictogram (JPEG) uit een .nsp of .xci, met de keys van de gebruiker.
+pub fn game_icon<F: Read + Seek>(mut file: F, keys: &Keys) -> Result<Vec<u8>, Error> {
+    let mut head = [0; 0x138];
+    file.read_exact(&mut head)?;
+    let files = if &head[0x100..0x104] == b"HEAD" {
+        let root = listing(&mut file, u64_at(&head, 0x130)?)?;
+        let secure = root.iter().find(|(name, ..)| name == "secure").ok_or(Error::Damaged)?.1;
+        listing(&mut file, secure)?
+    } else {
+        listing(&mut file, 0)?
+    };
+    const CONTROL: u8 = 2;
+    let mut problem = Error::Damaged;
+    for (_, start, size) in files.into_iter().filter(|(name, ..)| name.ends_with(".nca")) {
+        match Nca::open(Part { file: &mut file, start, size, at: 0 }, keys) {
+            Ok(mut nca) if nca.content() == CONTROL => {
+                return nca
+                    .romfs_file(keys, |n| n == "icon_AmericanEnglish.dat" || n == "icon_BritishEnglish.dat")
+                    .or_else(|_| nca.romfs_file(keys, |n| n.starts_with("icon_")));
+            }
+            Ok(_) => {}
+            Err(e) => problem = e,
+        }
+    }
+    Err(problem)
 }
 
 const SYSTEM_VERSION: u64 = 0x0100_0000_0000_0809;
@@ -218,7 +299,7 @@ pub fn firmware_version<F: Read + Seek>(file: F, keys: &Keys) -> Result<Option<S
     if nca.program_id() != SYSTEM_VERSION || !matches!(nca.content(), 4 | 5) {
         return Ok(None);
     }
-    let data = nca.romfs_file(keys, "file")?;
+    let data = nca.romfs_file(keys, |n| n == "file")?;
     let text = data.get(0x68..0x80).ok_or(Error::Damaged)?;
     let text: String = text.iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
     if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit() || c == '.') {
@@ -252,14 +333,20 @@ pub mod tests {
 
     /// Een nagemaakt versiepakket volgens de beschreven indeling, met verzonnen keys.
     pub fn version_nca(version: &str, generation: u8) -> Vec<u8> {
-        let mut romfs = vec![0; 0x200];
+        let mut file = [0; 0x100];
+        file[0x68..0x68 + version.len()].copy_from_slice(version.as_bytes());
+        nca(4, "file", &file, generation)
+    }
+
+    fn nca(content: u8, name: &str, data: &[u8], generation: u8) -> Vec<u8> {
+        let mut romfs = vec![0; (0x100 + data.len()).next_multiple_of(16)];
         let mut put = |at: usize, v: &[u8]| romfs[at..at + v.len()].copy_from_slice(v);
-        for (at, v) in [(0, 0x50u64), (0x38, 0x50), (0x40, 0x24), (0x48, 0x80), (0x50 + 8, 0), (0x50 + 16, 0x100)] {
+        for (at, v) in [(0, 0x50u64), (0x38, 0x50), (0x40, 0x20 + name.len().next_multiple_of(4) as u64), (0x48, 0x100), (0x50 + 8, 0), (0x50 + 16, data.len() as u64)] {
             put(at, &v.to_le_bytes());
         }
-        put(0x50 + 0x1C, &4u32.to_le_bytes());
-        put(0x50 + 0x20, b"file");
-        put(0x80 + 0x68, version.as_bytes());
+        put(0x50 + 0x1C, &(name.len() as u32).to_le_bytes());
+        put(0x50 + 0x20, name.as_bytes());
+        put(0x100, data);
         let section_key = [0x55; 16];
         let counter = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let cipher = Aes128::new(&Array::from(section_key));
@@ -278,7 +365,7 @@ pub mod tests {
         put(0x490, &level.to_le_bytes());
         put(0x540, &counter);
         put(0x200, b"NCA3");
-        put(0x205, &[4, 2, 2]);
+        put(0x205, &[content, 2, 2]);
         put(0x210, &SYSTEM_VERSION.to_le_bytes());
         put(0x220, &[generation + 1]);
         put(0x240, &(start as u32 / 0x200).to_le_bytes());
@@ -291,6 +378,49 @@ pub mod tests {
         head.extend(vec![0; level as usize]);
         head.extend(romfs);
         head
+    }
+
+    /// Verpakt bestanden als NSP (PFS0) of als deel van een XCI (HFS0).
+    fn pack(magic: &[u8; 4], entry: usize, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let names = files.iter().map(|(n, _)| format!("{n}\0")).collect::<String>();
+        let mut out = magic.to_vec();
+        out.extend([files.len() as u32, names.len() as u32, 0].map(u32::to_le_bytes).concat());
+        let (mut data, mut name) = (0u64, 0u32);
+        for (n, d) in files {
+            let mut e = [data, d.len() as u64].map(u64::to_le_bytes).concat();
+            e.extend(name.to_le_bytes());
+            e.resize(entry, 0);
+            out.extend(e);
+            (data, name) = (data + d.len() as u64, name + n.len() as u32 + 1);
+        }
+        out.extend(names.as_bytes());
+        files.iter().for_each(|(_, d)| out.extend(*d));
+        out
+    }
+
+    #[test]
+    fn finds_icon_in_nsp_and_xci() {
+        let keys = Keys::parse(TEST_KEYS);
+        let control = nca(2, "icon_AmericanEnglish.dat", b"plaatje!", 0x10);
+        let other = version_nca("1.0", 0x10);
+        let files: [(&str, &[u8]); 3] = [("a.tik", b"x"), ("b.nca", &other), ("c.nca", &control)];
+        let nsp = pack(b"PFS0", 0x18, &files);
+        assert_eq!(game_icon(Cursor::new(&nsp), &keys), Ok(b"plaatje!".to_vec()));
+        let secure = pack(b"HFS0", 0x40, &files);
+        let root = pack(b"HFS0", 0x40, &[("update", b""), ("secure", &secure)]);
+        let mut xci = vec![0; 0x200];
+        xci[0x100..0x104].copy_from_slice(b"HEAD");
+        xci[0x130..0x138].copy_from_slice(&0x200u64.to_le_bytes());
+        xci.extend(root);
+        assert_eq!(game_icon(Cursor::new(&xci), &keys), Ok(b"plaatje!".to_vec()));
+        for (i, good) in [&nsp, &xci].into_iter().enumerate() {
+            for at in (0..good.len()).step_by(7 + i) {
+                let mut bad = good.to_vec();
+                bad[at] ^= 0xA5;
+                let _ = game_icon(Cursor::new(&bad), &keys);
+                let _ = game_icon(Cursor::new(&good[..at]), &keys);
+            }
+        }
     }
 
     #[test]
