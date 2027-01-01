@@ -9,6 +9,7 @@ use super::ipc::{Reply, Request};
 use super::kernel::{Event, Object, Os};
 use super::mem::Memory;
 use super::nca::Source;
+use super::online;
 use super::system;
 use std::fs::File;
 use std::path::PathBuf;
@@ -58,6 +59,7 @@ pub enum Service {
     System(system::Part),
     Audio(audio::Part),
     Fonts,
+    Online(online::Part),
 }
 
 const LANGUAGE: u64 = u64::from_le_bytes(*b"en-US\0\0\0");
@@ -91,7 +93,7 @@ fn open(name: &str) -> Option<Service> {
         "nvdrv" | "nvdrv:a" | "nvdrv:s" | "nvdrv:t" => Service::Nv,
         "fsp-srv" => Service::FsProxy,
         "fatal:u" => Service::Fatal,
-        _ => return system::open(name).or_else(|| audio::open(name)).or_else(|| fonts::open(name)),
+        _ => return system::open(name).or_else(|| audio::open(name)).or_else(|| fonts::open(name)).or_else(|| online::open(name)),
     })
 }
 
@@ -128,6 +130,7 @@ impl Service {
             Self::System(_) => "systeem",
             Self::Audio(part) => part.name(),
             Self::Fonts => "pl",
+            Self::Online(part) => part.name(),
         }
     }
 
@@ -155,6 +158,7 @@ impl Service {
             Self::Directory(_) => " (map)".into(),
             Self::Storage(_) => " (gegevens)".into(),
             Self::Audio(part) => part.detail().into(),
+            Self::Online(part) => format!(" ({part:?})"),
             _ => String::new(),
         };
         format!("{}{part}", self.name())
@@ -201,6 +205,7 @@ impl Service {
             Self::System(part) => system::call(part, os, mem, req),
             Self::Audio(part) => part.call(os, mem, req),
             Self::Fonts => fonts::call(os, mem, req),
+            Self::Online(part) => part.call(os, mem, req),
             Self::Fatal => {
                 os.fatal = Some(req.u32(0));
                 Some(ok())

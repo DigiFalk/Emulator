@@ -17,6 +17,7 @@ pub mod nca;
 mod services;
 pub mod simd;
 mod system;
+mod online;
 mod trace;
 
 pub use display::Frame;

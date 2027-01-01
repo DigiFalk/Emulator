@@ -287,3 +287,15 @@ fn system_services_answer() {
     assert!(result.is_ok() && gaps.is_empty(), "{result:?} {gaps:?}");
     assert_eq!(std::fs::read(dir.path().join("saves/0100abcd00000000/speler/stand.bin")).unwrap(), b"vijf!");
 }
+
+#[test]
+fn online_services_start_but_reach_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut machine = Machine::load_nro(include_bytes!("nx/data/online.nro"), dir.path().join("sd")).unwrap();
+    let mut text = String::new();
+    let result = machine.run(&AtomicBool::new(false), &mut Text(|t: &[u8]| text.push_str(std::str::from_utf8(t).unwrap())));
+    let gaps: Vec<_> = machine.gaps().collect();
+    let want = "bsd 0\nsocket 1, verbinden -1 101\nlezen -1 11, sluiten 0\nssl 0\nssl-verbinding 0 0, handdruk lukt 0\namiibo 0\nleesplaten 0 0\n";
+    assert_eq!(text, want, "{result:?} {gaps:?}");
+    assert!(result.is_ok() && gaps.is_empty(), "{result:?} {gaps:?}");
+}
