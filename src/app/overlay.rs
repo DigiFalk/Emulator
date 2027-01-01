@@ -45,9 +45,11 @@ impl App {
     /// Kleine knop rechtsboven, die vanzelf weer verdwijnt.
     pub(super) fn overlay_hint(&mut self, ui: &mut egui::Ui) {
         let Some(own) = &mut self.session else { return };
-        own.hint = Rect::NOTHING;
+        (own.hint, own.note) = (Rect::NOTHING, Rect::NOTHING);
         if own.dark() && !own.help {
             self.dark_notice(ui);
+        } else {
+            self.report_button(ui);
         }
         let Some(own) = &mut self.session else { return };
         let moved = ui.input(|i| i.pointer.time_since_last_movement()) < HINT.as_secs_f32() / 2.0;
@@ -72,6 +74,24 @@ impl App {
             if clicked {
                 own.show_help(true);
             }
+        }
+    }
+
+    /// Bij de Switch is nog niet alles af: het verslag is daarom altijd in één keer te kopiëren.
+    fn report_button(&mut self, ui: &mut egui::Ui) {
+        let Some(own) = self.session.as_mut().filter(|own| !own.help && own.system == "switch" && !own.report.lock().unwrap().is_empty()) else { return };
+        let done = own.noted.is_some_and(|t| t.elapsed() < HINT);
+        let text = if done { "Gekopieerd, je kunt het nu plakken" } else { "Verslag kopiëren" };
+        let painter = ui.painter();
+        let key = Mark::Key("F2".into());
+        let text = painter.layout_no_wrap(text.into(), FontId::proportional(16.0), DARK.text);
+        let area = Rect::from_min_size(ui.max_rect().left_top() + vec2(12.0, 12.0), vec2(key.width(painter, 22.0) + text.size().x + 32.0, 38.0));
+        painter.rect_filled(area, CornerRadius::same(19), Color32::from_black_alpha(190));
+        let x = area.left() + 12.0 + key.paint(painter, pos2(area.left() + 12.0, area.center().y), 22.0, &DARK);
+        painter.galley(pos2(x + 8.0, area.center().y - text.size().y / 2.0), text, DARK.text);
+        own.note = area;
+        if ui.interact(area, ui.scope_id().with("verslagknop"), Sense::click()).clicked() {
+            self.copy_report(ui.ctx());
         }
     }
 

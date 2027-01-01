@@ -52,6 +52,8 @@ struct Own {
     /// Zie `launch::Session::report`.
     report: Arc<Mutex<String>>,
     copied: bool,
+    /// Wanneer het verslag voor het laatst tijdens het spelen gekopieerd is.
+    noted: Option<Instant>,
     /// Sinds wanneer het beeld helemaal zwart is.
     black: Option<Instant>,
     picture: Option<egui::TextureHandle>,
@@ -76,6 +78,8 @@ struct Own {
     held: u64,
     /// De knop op het scherm voor het overzicht; aanraken is dan niet voor het spel.
     hint: egui::Rect,
+    /// Hetzelfde voor de knop die het verslag kopieert.
+    note: egui::Rect,
 }
 
 fn copy_progress(ui: &mut egui::Ui, copy: &storage::Copy) {
@@ -433,6 +437,7 @@ impl App {
                 name: game.name.clone(),
                 report: session.report.clone(),
                 copied: false,
+                noted: None,
                 black: None,
                 session: Some(session),
                 text: String::new(),
@@ -450,6 +455,7 @@ impl App {
                 release: false,
                 held: 0,
                 hint: egui::Rect::NOTHING,
+                note: egui::Rect::NOTHING,
             });
             return;
         }
@@ -584,12 +590,13 @@ impl App {
         if own.session.is_none() {
             return;
         }
-        let (mut leave, mut toggle) = (false, false);
+        let (mut leave, mut toggle, mut note) = (false, false, false);
         ctx.input(|i| {
             pad.buttons |= keys.iter().filter(|(k, _)| i.key_down(*k)).fold(0, |all, (_, b)| all | b);
             leave = i.key_pressed(Key::Escape);
             toggle = i.key_pressed(Key::F1);
-            pad.touch = i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten().filter(|p| own.area.contains(*p) && !own.hint.contains(*p)).map(|p| {
+            note = i.key_pressed(Key::F2);
+            pad.touch = i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten().filter(|p| own.area.contains(*p) && !own.hint.contains(*p) && !own.note.contains(*p)).map(|p| {
                 let at = (p - own.area.min) / own.area.size();
                 [(at.x * WIDTH as f32) as u32, (at.y * HEIGHT as f32) as u32]
             });
@@ -633,6 +640,8 @@ impl App {
         }
         if leave || pressed & LEAVE == LEAVE {
             self.close_session();
+        } else if note {
+            self.copy_report(ctx);
         }
     }
 
@@ -764,6 +773,7 @@ impl App {
         if !text.is_empty() {
             ctx.copy_text(text);
             own.copied = true;
+            own.noted = Some(Instant::now());
         }
     }
 

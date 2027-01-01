@@ -178,9 +178,9 @@ fn graphics_chip_reads_storage_buffers_and_astc() {
     }
 }
 
-/// Een rekenprogramma dat alles gebruikt, en wissen in een 3D-beeld. Het programma kijkt zelf na of het klopt.
-#[test]
-fn graphics_chip_computes() {
+/// Draait een programma dat zelf nakijkt of de videochip het goed deed, en geeft wat het meldt.
+/// `None` als deze computer geen geschikte videokaart heeft.
+fn checks_itself(nro: &[u8]) -> Option<String> {
     struct Listen<'a>(&'a AtomicBool, String);
     impl Host for Listen<'_> {
         fn text(&mut self, bytes: &[u8]) {
@@ -189,16 +189,32 @@ fn graphics_chip_computes() {
         }
     }
     let sd = tempfile::tempdir().unwrap();
-    let mut machine = Machine::load_nro(include_bytes!("nx/data/reken.nro"), sd.path().into()).unwrap();
+    let mut machine = Machine::load_nro(nro, sd.path().into()).unwrap();
     let stop = AtomicBool::new(false);
     let mut listen = Listen(&stop, String::new());
     machine.run(&stop, &mut listen).unwrap();
     let gaps: Vec<_> = machine.gaps().collect();
     if gaps.iter().any(|g| g.contains("3D-beeld kan niet")) && std::env::var("HRG_VULKAN_NEEDED").unwrap_or_default().is_empty() {
-        return;
+        return None;
     }
     assert_eq!(gaps, Vec::<&str>::new());
-    assert_eq!(listen.1, "fout 0 0 0 0, totaal 4096\n");
+    Some(listen.1)
+}
+
+/// Een rekenprogramma dat alles gebruikt, en wissen in een 3D-beeld.
+#[test]
+fn graphics_chip_computes() {
+    if let Some(said) = checks_itself(include_bytes!("nx/data/reken.nro")) {
+        assert_eq!(said, "fout 0 0 0 0, totaal 4096\n");
+    }
+}
+
+/// Beelden van verschillende maten die elkaars geheugen hergebruiken.
+#[test]
+fn graphics_chip_keeps_overlapping_images_apart() {
+    if let Some(said) = checks_itself(include_bytes!("nx/data/overlap.nro")) {
+        assert_eq!(said, "fout 0 0 0\n");
+    }
 }
 
 /// Klaarzetten verandert niets aan de uitkomst, en de helft van de beelden tonen vertraagt niets.

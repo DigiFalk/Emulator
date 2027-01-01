@@ -298,6 +298,11 @@ impl Images {
             return Ok(());
         }
         others.sort_by_key(|o| self.get(*o).content);
+        // Wat helemaal onder een nieuwer beeld ligt, doet er niet meer toe.
+        let whole = |o: &usize| self.get(*o).key.cpu <= from && self.get(*o).key.cpu + self.get(*o).size >= to;
+        if let Some(at) = others.iter().rposition(whole) {
+            others.drain(..at);
+        }
         let plans: Option<Vec<_>> = others.iter().map(|o| Some((*o, self.plan(*o, id)?))).collect();
         if let Some(plans) = plans {
             vk.pause();
@@ -346,6 +351,33 @@ impl Images {
         let clock = self.clock;
         let image = self.get_mut(id);
         (image.content, image.looked) = (clock, clock);
+        self.bury(id, false);
+    }
+
+    /// Oudere beelden die helemaal onder dit beeld liggen hebben niets meer dat telt. Met `partly`
+    /// haalt ook wie er half onder ligt zijn inhoud voortaan weer uit het geheugen.
+    fn bury(&mut self, id: usize, partly: bool) {
+        let top = self.get(id);
+        let (from, to, content) = (top.key.cpu, top.key.cpu + top.size, top.content);
+        let list = &mut self.list;
+        self.newer.retain(|o| {
+            let image = list[*o].as_mut().expect("bestaand beeld");
+            let (start, end) = (image.key.cpu, image.key.cpu + image.size);
+            if *o == id || image.content >= content || start >= to || end <= from {
+                return true;
+            }
+            let under = start >= from && end <= to;
+            if !(under || partly) {
+                return true;
+            }
+            image.modified = false;
+            image.content = 0;
+            if partly {
+                // Dwingt opnieuw laden af, ook als het geheugen toevallig hetzelfde lijkt.
+                (image.hash, image.stamp, image.seen) = (!image.hash, 0, u64::MAX);
+            }
+            false
+        });
     }
 
     /// Er is in getekend; wie het leest moet daarop wachten.
@@ -453,6 +485,17 @@ impl Images {
 
     /// Schrijft wat de videokaart tekende terug naar het geheugen van de Switch.
     fn save(&mut self, vk: &mut Vulkan, mem: &mut Memory, id: usize) -> Result<()> {
+        // Een ouder beeld dat er maar half onder ligt gaat eerst, anders is de rest daarvan kwijt.
+        let top = self.get(id);
+        let (start, end, content) = (top.key.cpu, top.key.cpu + top.size, top.content);
+        let half = |i: &Image| i.content < content && i.key.cpu < end && i.key.cpu + i.size > start && (i.key.cpu < start || i.key.cpu + i.size > end);
+        let mut older: Vec<usize> = self.newer.iter().copied().filter(|o| *o != id && half(self.get(*o))).collect();
+        older.sort_by_key(|o| self.get(*o).content);
+        for o in older {
+            if self.get(o).modified {
+                self.save(vk, mem, o)?;
+            }
+        }
         let image = self.get(id);
         let (key, size, from) = (image.key, image.size, image.vk);
         let planes: &[(vk::ImageAspectFlags, u32)] =
@@ -487,13 +530,24 @@ impl Images {
         let linear = if key.kind.has_stencil() { merge(key.kind, &plane(0), &plane(1)) } else { plane(0) };
         vk.discard(Garbage::Buffer(buffer));
         if let Ok(mut raw) = mem.bytes(key.cpu, size) {
+            let old = raw.clone();
             key.layout.tile(&linear, &mut raw);
+            // Waar een ander beeld nieuwer is, blijft het geheugen zoals het was.
+            let content = self.get(id).content;
+            for other in self.newer.iter().filter(|o| **o != id).map(|o| self.get(*o)).filter(|o| o.content > content) {
+                let (from, to) = (other.key.cpu.max(key.cpu), (other.key.cpu + other.size).min(key.cpu + size));
+                if from < to {
+                    let part = (from - key.cpu) as usize..(to - key.cpu) as usize;
+                    raw[part.clone()].copy_from_slice(&old[part]);
+                }
+            }
             let _ = mem.write(key.cpu, &raw);
             let stamp = mem.watch(key.cpu, size);
             let touches = mem.touches();
             let image = self.get_mut(id);
             (image.hash, image.stamp, image.seen) = (hash(&raw), stamp, touches);
         }
+        self.bury(id, true);
         self.get_mut(id).modified = false;
         self.newer.retain(|o| *o != id);
         Ok(())
@@ -504,7 +558,10 @@ impl Images {
         let mut hit: Vec<usize> = self.newer.iter().copied().filter(|o| self.get(*o).key.cpu < cpu + len && self.get(*o).key.cpu + self.get(*o).size > cpu).collect();
         hit.sort_by_key(|o| self.get(*o).content);
         for id in hit {
-            self.save(vk, mem, id)?;
+            self.look(vk, mem, id)?;
+            if self.get(id).modified {
+                self.save(vk, mem, id)?;
+            }
         }
         Ok(())
     }
@@ -570,6 +627,7 @@ impl Images {
         let mut old: Vec<(u64, usize)> = self.list.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (p.used, i))).filter(|(used, _)| used + 30 < now).collect();
         old.sort();
         for (_, id) in old.into_iter().take(64) {
+            self.look(vk, mem, id)?;
             if self.get(id).modified {
                 self.save(vk, mem, id)?;
             }

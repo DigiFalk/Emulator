@@ -315,8 +315,8 @@ impl App {
             })
         });
         match pressed {
-            // Escape sluit een spel af, F1 toont de knoppen en F11 wisselt het beeld; die blijven vrij.
-            Some(Key::Escape | Key::F1 | Key::F11) => self.stop_waiting(),
+            // Escape sluit een spel af, F1 toont de knoppen, F2 kopieert het verslag en F11 wisselt het beeld; die blijven vrij.
+            Some(Key::Escape | Key::F1 | Key::F2 | Key::F11) => self.stop_waiting(),
             Some(key) => {
                 self.stop_waiting();
                 assign_key(&mut self.config, target, key);
