@@ -1,6 +1,7 @@
 //! De videochip van de Switch (Tegra X1, "Maxwell"): de driver waar programma's mee praten,
 //! de opdrachtstroom en het tekenen zelf, dat via Vulkan op de videokaart van de speler gebeurt.
 
+mod astc;
 mod channel;
 mod draw;
 mod formats;
@@ -343,7 +344,9 @@ impl Gpu {
                 let add = if flags & 0x100 != 0 { u32_at(data, 20) } else { 0 };
                 let time = self.ticks();
                 let mut chip = channel::Chip { mem, space: &self.space, renderer: &mut self.renderer, gaps: &mut self.gaps, time };
+                let began = std::time::Instant::now();
                 self.channels[n].submit(&mut chip, &entries);
+                self.renderer.work.busy(began.elapsed());
                 let value = &mut self.syncpoints[point as usize];
                 *value = value.wrapping_add(add).wrapping_add(if flags & 2 != 0 { 2 } else { 0 });
                 put(data, 16, point);
@@ -357,6 +360,8 @@ impl Gpu {
     /// Met `look` kijken we ook wat er in de tekendoelen staat. Dat kost even tijd.
     pub fn report(&mut self, mem: &mut Memory, look: bool, out: &mut String) {
         const SAMPLE: u64 = 1 << 20;
+        let waited = self.renderer.waited();
+        self.renderer.work.speed(waited, out);
         let places = if look { self.renderer.work.places() } else { Vec::new() };
         let filled: Vec<_> = places
             .into_iter()

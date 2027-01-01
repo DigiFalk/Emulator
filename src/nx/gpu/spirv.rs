@@ -12,6 +12,7 @@ pub mod op {
     pub const TYPE_IMAGE: u16 = 25;
     pub const TYPE_SAMPLED_IMAGE: u16 = 27;
     pub const TYPE_ARRAY: u16 = 28;
+    pub const TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
     pub const TYPE_FUNCTION: u16 = 33;
@@ -26,6 +27,7 @@ pub mod op {
     pub const LOAD: u16 = 61;
     pub const STORE: u16 = 62;
     pub const ACCESS_CHAIN: u16 = 65;
+    pub const ARRAY_LENGTH: u16 = 68;
     pub const DECORATE: u16 = 71;
     pub const MEMBER_DECORATE: u16 = 72;
     pub const COMPOSITE_CONSTRUCT: u16 = 80;
@@ -131,6 +133,7 @@ pub mod storage {
     pub const UNIFORM: u32 = 2;
     pub const OUTPUT: u32 = 3;
     pub const FUNCTION: u32 = 7;
+    pub const STORAGE_BUFFER: u32 = 12;
 }
 
 pub mod decoration {
@@ -140,6 +143,7 @@ pub mod decoration {
     pub const NO_PERSPECTIVE: u32 = 13;
     pub const FLAT: u32 = 14;
     pub const NO_CONTRACTION: u32 = 42;
+    pub const NON_WRITABLE: u32 = 24;
     pub const LOCATION: u32 = 30;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
@@ -288,6 +292,40 @@ impl Builder {
 
     pub fn label(&mut self, id: u32) {
         self.stmt(op::LABEL, &[id]);
+    }
+
+    /// Waar een waarde uit opgeteld is, het dichtstbijzijnde eerst. Volgt optellen, kiezen en
+    /// variabelen terug; `found` stopt het zoeken door `Some` te geven.
+    pub fn origin<T>(&self, start: u32, mut found: impl FnMut(u32) -> Option<T>) -> Option<T> {
+        let (mut made, mut stores) = (HashMap::new(), HashMap::<u32, Vec<u32>>::new());
+        let mut at = 0;
+        while at < self.code.len() {
+            let (code, len) = (self.code[at] as u16, (self.code[at] >> 16) as usize);
+            let args = &self.code[at + 1..at + len];
+            match code {
+                op::STORE => stores.entry(args[0]).or_default().push(args[1]),
+                op::LOAD | op::I_ADD | op::I_SUB | op::BITCAST | op::BITWISE_OR => _ = made.insert(args[1], (code, &args[2..])),
+                op::SELECT => _ = made.insert(args[1], (code, &args[3..])),
+                _ => {}
+            }
+            at += len;
+        }
+        let (mut queue, mut seen) = (std::collections::VecDeque::from([start]), std::collections::HashSet::new());
+        while let Some(id) = queue.pop_front() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(answer) = found(id) {
+                return Some(answer);
+            }
+            match made.get(&id) {
+                // Het laatst geschreven gaat voor.
+                Some((op::LOAD, args)) => queue.extend(stores.get(&args[0]).into_iter().flatten().rev()),
+                Some((_, args)) => queue.extend(*args),
+                None => {}
+            }
+        }
+        None
     }
 
     /// Maakt de module af. `model` is 0 voor hoekpunten en 4 voor pixels.

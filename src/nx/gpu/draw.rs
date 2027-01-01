@@ -2,8 +2,8 @@
 
 use super::channel::{Draw, Engine3d, Regs};
 use super::formats::{self, Format, Kind, Number};
-use super::images::{hash, Images, View};
-use super::shader::{self, Options, Stage, CONST_SLOTS, HANDLES, STAGE_BINDINGS};
+use super::images::{hash, unpacked, Images, View};
+use super::shader::{self, Options, Stage, CONST_SLOTS, HANDLES, STAGE_BINDINGS, STORAGE_FIRST};
 use super::texture::Layout;
 use super::textures::{self, compare};
 use super::vulkan::{Buffer, Garbage, Result, Vulkan};
@@ -13,6 +13,7 @@ use crate::nx::mem::Memory;
 use ash::vk;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 type Gaps = BTreeSet<String>;
 
@@ -100,6 +101,10 @@ impl Renderer {
     pub fn new_batch(&mut self) {}
 
     /// Zorgt dat het geheugen klopt voordat iets anders dan de videokaart het leest.
+    pub fn waited(&self) -> Duration {
+        if let State::Ready(p) = &self.state { p.vk.waited.take() } else { Duration::ZERO }
+    }
+
     pub fn settle(&mut self, mem: &mut Memory, cpu: u64, len: u64) {
         if let State::Ready(p) = &mut self.state {
             let _ = p.images.settle(&mut p.vk, mem, cpu, len);
@@ -209,7 +214,8 @@ struct Painter {
     places: HashMap<(u64, bool), Place>,
     programs: HashMap<u64, Rc<Program>>,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
-    layouts: HashMap<(Vec<u32>, Vec<u32>), (vk::DescriptorSetLayout, vk::PipelineLayout)>,
+    /// Per gebruikte aansluitingen: constanten, beelden en opslagbuffers.
+    layouts: HashMap<[Vec<u32>; 3], (vk::DescriptorSetLayout, vk::PipelineLayout)>,
     samplers: HashMap<[u32; 8], vk::Sampler>,
     stored: HashMap<(u64, u64, u32), Stored>,
     pass: Option<(Vec<vk::ImageView>, vk::ImageView)>,
@@ -603,7 +609,8 @@ impl Painter {
         let supported = match t.format.vk.as_raw() {
             131..=146 => can.bc,
             147..=156 => can.etc,
-            157..=184 => can.astc,
+            // Kan de kaart dit niet, dan pakken we het zelf uit.
+            157..=184 => true,
             _ => t.format.bytes != 12,
         };
         if !supported {
@@ -626,7 +633,12 @@ impl Painter {
             (_, true) => vk::ImageAspectFlags::STENCIL,
             _ => vk::ImageAspectFlags::DEPTH,
         };
-        let view = View { kind, format: t.format.vk, aspect, swizzle: t.swizzle, level: t.first_level, levels: t.levels, layer: t.first_layer, layers, target: false };
+        let format = if unpacked(&self.vk, &t.format) {
+            if t.format.vk.as_raw() % 2 == 0 { vk::Format::R8G8B8A8_SRGB } else { vk::Format::R8G8B8A8_UNORM }
+        } else {
+            t.format.vk
+        };
+        let view = View { kind, format, aspect, swizzle: t.swizzle, level: t.first_level, levels: t.levels, layer: t.first_layer, layers, target: false };
         let number = if t.stencil { Number::Uint } else { formats::number(t.format.vk) };
         Ok((self.images.view(&self.vk, id, view)?, number))
     }
@@ -658,7 +670,7 @@ impl Painter {
             } else {
                 // Verandert steeds: dan is opletten duurder dan elke keer kopiëren.
                 let (data, range) = make(mem.bytes(cpu, len).map_err(|_| "hoekpunten buiten het geheugen")?);
-                let (buffer, at, to) = self.vk.ring(data.len() as u64, 16)?;
+                let (buffer, at, to) = self.vk.ring(data.len() as u64, self.vk.can.storage_align)?;
                 to.copy_from_slice(&data);
                 return Ok((buffer, at, range));
             }
@@ -729,20 +741,22 @@ impl Painter {
         }
 
         // Aansluitingen
-        let used = |info: Option<&shader::Info>, stage: u32| -> (Vec<u32>, Vec<u32>) {
+        let used = |info: Option<&shader::Info>, stage: u32| -> (Vec<u32>, Vec<u32>, Vec<u32>) {
             let Some(info) = info else { return Default::default() };
             let first = stage * STAGE_BINDINGS;
             (
                 (0..CONST_SLOTS as u32).filter(|s| info.consts[*s as usize] > 0).map(|s| first + s).collect(),
                 (0..info.textures.len() as u32).map(|t| first + CONST_SLOTS as u32 + t).collect(),
+                (0..info.storages.len() as u32).map(|s| first + STORAGE_FIRST + s).collect(),
             )
         };
-        let (mut buffers, mut images) = used(Some(vertex_info), 0);
+        let (mut buffers, mut images, mut storages) = used(Some(vertex_info), 0);
         let more = used(fragment_info, 1);
         buffers.extend(more.0);
         images.extend(more.1);
-        let (set_layout, layout) = self.layout(&buffers, &images)?;
-        let set = if buffers.is_empty() && images.is_empty() { None } else { Some(self.vk.descriptor_set(set_layout)?) };
+        storages.extend(more.2);
+        let (set_layout, layout) = self.layout(&buffers, &images, &storages)?;
+        let set = if buffers.is_empty() && images.is_empty() && storages.is_empty() { None } else { Some(self.vk.descriptor_set(set_layout)?) };
         let mut spots = Vec::with_capacity(buffers.len());
         for b in &buffers {
             let (stage, slot) = ((b / STAGE_BINDINGS) as usize, (b % STAGE_BINDINGS) as usize);
@@ -756,13 +770,40 @@ impl Painter {
             }
             spots.push(vk::DescriptorBufferInfo { buffer, offset: at, range: (len as u64).max(16) });
         }
+        for b in &storages {
+            let (stage, n) = ((b / STAGE_BINDINGS) as usize, (b % STAGE_BINDINGS - STORAGE_FIRST) as usize);
+            let info = if stage == 0 { vertex_info } else { fragment_info.unwrap_or(vertex_info) };
+            let (slot, offset) = info.storages[n];
+            let mut raw = [0; 12];
+            let table = engine.consts[[0, 4][stage]][slot as usize];
+            if offset + 12 <= table.size {
+                let _ = space.read(mem, table.va + u64::from(offset), &mut raw);
+            }
+            let (va, size) = (u64::from_le_bytes(raw[..8].try_into().unwrap()), u32::from_le_bytes(raw[8..].try_into().unwrap()));
+            let found = space.find(va).filter(|_| size > 0);
+            if found.is_none() && size > 0 {
+                missing(gaps, "opslagbuffer buiten het geheugen");
+            }
+            spots.push(match found {
+                Some((cpu, left)) => {
+                    let len = u64::from(size).min(left).min(128 << 20);
+                    let (buffer, offset, _) = self.stored(mem, cpu, len, 0, &padded)?;
+                    vk::DescriptorBufferInfo { buffer, offset, range: len.next_multiple_of(4) }
+                }
+                None => {
+                    let (buffer, offset, to) = self.vk.ring(16, self.vk.can.storage_align)?;
+                    to.fill(0);
+                    vk::DescriptorBufferInfo { buffer, offset, range: 16 }
+                }
+            });
+        }
         if let Some(set) = set {
             let views: Vec<_> = pictures.iter().flatten().map(|(view, sampler, _)| vk::DescriptorImageInfo { sampler: *sampler, image_view: *view, image_layout: vk::ImageLayout::GENERAL }).collect();
             let base = vk::WriteDescriptorSet::default().dst_set(set);
-            let mut writes: Vec<_> = buffers
-                .iter()
+            let kinds = buffers.iter().map(|b| (b, vk::DescriptorType::UNIFORM_BUFFER)).chain(storages.iter().map(|b| (b, vk::DescriptorType::STORAGE_BUFFER)));
+            let mut writes: Vec<_> = kinds
                 .zip(&spots)
-                .map(|(b, s)| base.dst_binding(*b).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(std::slice::from_ref(s)))
+                .map(|((b, kind), s)| base.dst_binding(*b).descriptor_type(kind).buffer_info(std::slice::from_ref(s)))
                 .collect();
             writes.extend(images.iter().zip(&views).map(|(b, v)| base.dst_binding(*b).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(std::slice::from_ref(v))));
             // SAFETY: de verzameling is nieuw en alle verwijzingen leven nog.
@@ -832,10 +873,7 @@ impl Painter {
             } else {
                 (cpu, want, 0)
             };
-            let (buffer, at, _) = self.stored(mem, cpu, len, 0, &|mut raw| {
-                raw.resize(raw.len() + 16, 0);
-                (raw, (0, 0, 0))
-            })?;
+            let (buffer, at, _) = self.stored(mem, cpu, len, 0, &padded)?;
             sources.push(buffer);
             offsets.push(at + into);
             strides.push(stride);
@@ -856,7 +894,7 @@ impl Painter {
             clamp: self.vk.can.depth_clamp && regs[0x64F] >> 3 & 3 != 0,
             coverage: regs[0x54F] & 1 != 0,
         };
-        let pipeline = self.pipeline(key)?;
+        let pipeline = self.pipeline(key, work)?;
         let cmd = self.begin(&targets)?;
         let color = targets.colors.iter().enumerate().filter_map(|(i, c)| c.map(|c| (i, c.0)));
         for (i, id) in color {
@@ -914,8 +952,8 @@ impl Painter {
         Ok(serial)
     }
 
-    fn layout(&mut self, buffers: &[u32], images: &[u32]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout)> {
-        let key = (buffers.to_vec(), images.to_vec());
+    fn layout(&mut self, buffers: &[u32], images: &[u32], storages: &[u32]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout)> {
+        let key = [buffers.to_vec(), images.to_vec(), storages.to_vec()];
         if let Some(l) = self.layouts.get(&key) {
             return Ok(*l);
         }
@@ -923,7 +961,7 @@ impl Painter {
             let stage = if *b < STAGE_BINDINGS { vk::ShaderStageFlags::VERTEX } else { vk::ShaderStageFlags::FRAGMENT };
             vk::DescriptorSetLayoutBinding::default().binding(*b).descriptor_type(kind).descriptor_count(1).stage_flags(stage)
         };
-        let all: Vec<_> = buffers.iter().map(|b| one(b, vk::DescriptorType::UNIFORM_BUFFER)).chain(images.iter().map(|b| one(b, vk::DescriptorType::COMBINED_IMAGE_SAMPLER))).collect();
+        let all: Vec<_> = buffers.iter().map(|b| one(b, vk::DescriptorType::UNIFORM_BUFFER)).chain(images.iter().map(|b| one(b, vk::DescriptorType::COMBINED_IMAGE_SAMPLER))).chain(storages.iter().map(|b| one(b, vk::DescriptorType::STORAGE_BUFFER))).collect();
         // SAFETY: gewone aanmaak.
         let made = unsafe {
             let set = self.vk.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&all), None)?;
@@ -933,10 +971,11 @@ impl Painter {
         Ok(made)
     }
 
-    fn pipeline(&mut self, key: PipelineKey) -> Go<vk::Pipeline> {
+    fn pipeline(&mut self, key: PipelineKey, work: &mut Work) -> Go<vk::Pipeline> {
         if let Some(p) = self.pipelines.get(&key) {
             return Ok(*p);
         }
+        let began = Instant::now();
         let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(key.shaders[0]).name(c"main")];
         if key.shaders[1] != vk::ShaderModule::null() {
             stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(key.shaders[1]).name(c"main"));
@@ -1032,6 +1071,7 @@ impl Painter {
         // SAFETY: alle onderdelen zijn hierboven compleet ingevuld.
         let made = unsafe { self.vk.device.create_graphics_pipelines(self.vk.pipelines, &[info], None) };
         let pipeline = made.map_err(|(_, e)| e)?[0];
+        work.built(began.elapsed());
         self.pipelines.insert(key, pipeline);
         Ok(pipeline)
     }
@@ -1226,6 +1266,12 @@ enum Rework {
     Quads,
     QuadStrip,
     Loop,
+}
+
+/// Ruimte erachter, zodat het laatste gegeven erbuiten mag lopen.
+fn padded(mut raw: Vec<u8>) -> (Vec<u8>, Range) {
+    raw.resize(raw.len() + 16, 0);
+    (raw, (0, 0, 0))
 }
 
 fn topology(v: u32) -> Go<(vk::PrimitiveTopology, Rework)> {

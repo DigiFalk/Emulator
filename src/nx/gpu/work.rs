@@ -3,6 +3,7 @@
 use ash::vk;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::time::{Duration, Instant};
 
 /// Zoveel tekendoelen en redenen komen er in het verslag.
 const SHOWN: usize = 40;
@@ -18,6 +19,18 @@ struct Picture {
     lost: BTreeMap<String, u32>,
 }
 
+/// Hoe snel het ging sinds het vorige verslag.
+#[derive(Default)]
+struct Speed {
+    since: Option<Instant>,
+    pictures: u32,
+    last: Option<Instant>,
+    worst: Duration,
+    /// Opdrachten van het programma verwerken, en daarvan het maken van tekenprogramma's.
+    busy: Duration,
+    built: (u32, Duration),
+}
+
 #[derive(Default)]
 pub struct Work {
     pub card: String,
@@ -28,6 +41,7 @@ pub struct Work {
     /// Gelezen woorden uit de opdrachtstroom, en uitgevoerde macro's.
     pub words: u64,
     pub macros: u64,
+    speed: Speed,
 }
 
 #[derive(Clone, Copy)]
@@ -60,10 +74,40 @@ impl Work {
         }
     }
 
+    pub fn busy(&mut self, time: Duration) {
+        self.speed.busy += time;
+    }
+    pub fn built(&mut self, time: Duration) {
+        self.speed.built = (self.speed.built.0 + 1, self.speed.built.1 + time);
+    }
+
+    /// Snelheid sinds het vorige verslag; daarna begint het tellen opnieuw.
+    pub fn speed(&mut self, waited: Duration, out: &mut String) {
+        let now = Instant::now();
+        let old = std::mem::take(&mut self.speed);
+        (self.speed.since, self.speed.last) = (Some(now), old.last);
+        let Some(since) = old.since else { return };
+        let secs = (now - since).as_secs_f64().max(0.001);
+        let share = |d: Duration| d.as_secs_f64() * 100.0 / secs;
+        let _ = writeln!(
+            out,
+            "Laatste {secs:.1} s: {:.1} beelden/s, langste beeld {} ms, videochip {:.0}% van de tijd (wachten op de videokaart {:.0}%), {} tekenprogramma's gemaakt in {} ms",
+            f64::from(old.pictures) / secs,
+            old.worst.as_millis(),
+            share(old.busy),
+            share(waited),
+            old.built.0,
+            old.built.1.as_millis()
+        );
+    }
+
     /// Het programma biedt een beeld aan; `drawn` zegt of de videokaart het getekend heeft.
     pub fn presented(&mut self, cpu: u64, drawn: bool) {
         self.shown = format!("{cpu:#x}, {}", if drawn { "getekend door de videokaart" } else { "niet door de videokaart getekend" });
         self.last = std::mem::take(&mut self.now);
+        let now = Instant::now();
+        self.speed.worst = self.speed.worst.max(self.speed.last.map_or(Duration::ZERO, |l| now - l));
+        (self.speed.last, self.speed.pictures) = (Some(now), self.speed.pictures + 1);
     }
 
     /// De doelen van het laatste beeld: (adres, aantal beeldpunten).

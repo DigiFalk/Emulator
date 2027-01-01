@@ -4,6 +4,7 @@
 //! worden. Elk beeld weet daarom hoe nieuw zijn inhoud is; wie iets nodig heeft, haalt eerst
 //! op wat elders nieuwer is.
 
+use super::astc;
 use super::formats::{Format, Kind};
 use super::texture::Layout;
 use super::vulkan::{Garbage, Piece, Result, Vulkan};
@@ -105,6 +106,17 @@ fn base(format: &Format) -> vk::Format {
     }
 }
 
+/// ASTC waar de videokaart zelf niets mee kan; staat er als gewone kleuren op.
+pub fn unpacked(vk: &Vulkan, format: &Format) -> bool {
+    !vk.can.astc && (157..=184).contains(&format.vk.as_raw())
+}
+
+impl Key {
+    fn unpacked(&self) -> bool {
+        self.layout.block != (1, 1) && self.vk == vk::Format::R8G8B8A8_UNORM
+    }
+}
+
 fn aspects(kind: Kind) -> vk::ImageAspectFlags {
     match kind {
         Kind::Plain => vk::ImageAspectFlags::COLOR,
@@ -148,7 +160,8 @@ impl Images {
 
     /// Het beeld bij dit stuk geheugen; maakt het als het er nog niet is.
     pub fn find(&mut self, vk: &mut Vulkan, mem: &mut Memory, cpu: u64, layout: Layout, format: &Format) -> Result<usize> {
-        let key = Key { cpu, layout, vk: base(format), kind: format.kind };
+        let real = if unpacked(vk, format) { vk::Format::R8G8B8A8_UNORM } else { base(format) };
+        let key = Key { cpu, layout, vk: real, kind: format.kind };
         match self.keys.get(&key) {
             Some(id) => Ok(*id),
             None => self.create(vk, mem, key),
@@ -370,8 +383,19 @@ impl Images {
                 let l = key.layout.level(level);
                 let line = l.line / key.layout.bytes as usize * bytes as usize;
                 let len = line * l.rows * l.depth as usize * key.layout.layers as usize;
-                let (buffer, offset, to) = vk.ring(len as u64, 16)?;
-                to.copy_from_slice(&data[from..from + len]);
+                let (buffer, offset) = if key.unpacked() {
+                    let slices = l.depth as usize * key.layout.layers as usize;
+                    let (width, height) = (l.width as usize, l.height as usize);
+                    let (buffer, offset, to) = vk.ring((width * height * 4 * slices) as u64, 16)?;
+                    for (raw, to) in data[from..from + len].chunks_exact(len / slices).zip(to.chunks_exact_mut(width * height * 4)) {
+                        astc::decode(raw, key.layout.block, width, height, to);
+                    }
+                    (buffer, offset)
+                } else {
+                    let (buffer, offset, to) = vk.ring(len as u64, 16)?;
+                    to.copy_from_slice(&data[from..from + len]);
+                    (buffer, offset)
+                };
                 from += len;
                 let region = Self::region(&key, level, aspect, offset);
                 // Is het beeld deze beurt al gebruikt, dan hoort de nieuwe inhoud erachteraan.
@@ -465,7 +489,7 @@ impl Images {
     fn plan(&self, from: usize, to: usize) -> Option<Vec<vk::ImageCopy>> {
         let (a, b) = (&self.get(from).key, &self.get(to).key);
         let (la, lb) = (&a.layout, &b.layout);
-        if la.bytes != lb.bytes || la.pitch != lb.pitch || a.kind != b.kind {
+        if a.unpacked() || b.unpacked() || la.bytes != lb.bytes || la.pitch != lb.pitch || a.kind != b.kind {
             return None;
         }
         let parts = |key: &Key| {

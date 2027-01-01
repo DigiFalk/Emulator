@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 
 /// Plekken voor constanten en beelden per deel van de tekenstraat.
 pub const CONST_SLOTS: usize = 18;
-pub const STAGE_BINDINGS: u32 = 64;
+/// Opslagbuffers komen na de beelden.
+pub const STORAGE_FIRST: u32 = 64;
+pub const STAGE_BINDINGS: u32 = 80;
 const RZ: u64 = 255;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -63,6 +65,8 @@ pub struct Options {
 #[derive(Clone, Debug, Default)]
 pub struct Info {
     pub textures: Vec<Texture>,
+    /// Opslagbuffers: tabel en plek waar adres (8 bytes) en grootte (4 bytes) staan.
+    pub storages: Vec<(u32, u32)>,
     /// Hoeveel bytes van elke tabel constanten gebruikt worden.
     pub consts: [u32; CONST_SLOTS],
     /// Algemene ingangen die gelezen worden.
@@ -116,6 +120,9 @@ struct Translator<'a> {
     flags: [u32; 4],
     consts: [u32; CONST_SLOTS],
     samplers: Vec<u32>,
+    storages: Vec<u32>,
+    /// Waarden die zo uit een tabel constanten komen: tabel en plek.
+    loaded: HashMap<u32, (u32, u32)>,
     generics: HashMap<u32, u32>,
     builtins: HashMap<u32, u32>,
     /// Plaats en clipafstanden worden pas aan het eind doorgegeven.
@@ -188,6 +195,8 @@ impl<'a> Translator<'a> {
             flags,
             consts: [0; CONST_SLOTS],
             samplers: Vec::new(),
+            storages: Vec::new(),
+            loaded: HashMap::new(),
             generics: HashMap::new(),
             builtins: HashMap::new(),
             position,
@@ -344,7 +353,9 @@ impl<'a> Translator<'a> {
         let pointer = self.b.pointer(storage::UNIFORM, self.t.u32);
         let (zero, row, column) = (self.u(0), self.u(offset / 16), self.u(offset / 4 % 4));
         let p = self.b.op(op::ACCESS_CHAIN, pointer, &[buffer, zero, row, column]);
-        Ok(self.uop(op::LOAD, &[p]))
+        let v = self.uop(op::LOAD, &[p]);
+        self.loaded.insert(v, (slot, offset));
+        Ok(v)
     }
     /// Constante op een berekend byteadres.
     fn load_const_at(&mut self, slot: u32, address: u32) -> R<u32> {
@@ -837,6 +848,7 @@ impl<'a> Translator<'a> {
             (0xEF, 0x50) => self.local(o, true),
             (0xEF, 0x10) => self.quad_swap(o),
             (0x50, 0xC8) | (0xF0, 0xC8) => self.system(o),
+            (0xEE, 0xD0) => self.ldg(o),
             (0xEF, 0x90) => self.ldc(o),
             (0xEF, 0xD8) => self.ald(o),
             (0xEF, 0xF0) => self.ast(o),
@@ -1559,6 +1571,87 @@ impl<'a> Translator<'a> {
         Ok(())
     }
 
+    /// LDG: lezen uit het hele geheugen. In de praktijk is dat altijd een opslagbuffer waarvan het
+    /// programma adres en grootte in de eerste tabel constanten zet; die buffer sluiten we aan.
+    fn ldg(&mut self, o: u64) -> R<()> {
+        /// Hier zet de bibliotheek van Nintendo ze neer; andere bibliotheken kiezen een eigen plek.
+        const USUAL: std::ops::Range<u32> = 0x110..0x610;
+        let kind = bits(o, 48, 3);
+        let words = match kind {
+            0..=4 => 1,
+            5 => 2,
+            6 => 4,
+            _ => return Err("LDG van deze breedte".into()),
+        };
+        if o >> 8 & 255 == RZ {
+            return Err("LDG van een vast adres".into());
+        }
+        let address = self.reg(o >> 8);
+        let fits = |id: u32, usual: bool| self.loaded.get(&id).copied().filter(|(slot, offset)| *slot == 0 && offset % 16 == 0 && (!usual || USUAL.contains(offset)));
+        let from = self.b.origin(address, |id| fits(id, true)).or_else(|| self.b.origin(address, |id| fits(id, false)));
+        let from = from.ok_or("LDG van een onbekend adres")?;
+        let n = match self.info.storages.iter().position(|s| *s == from) {
+            Some(n) => n,
+            None => self.add_storage(from)?,
+        };
+        let buffer = self.storages[n];
+        let base = self.load_const(from.0, from.1)?;
+        let more = self.u(((bits(o, 20, 24) << 8) as i32 >> 8) as u32);
+        let at = self.uop(op::I_SUB, &[address, base]);
+        let at = self.uop(op::I_ADD, &[at, more]);
+        let two = self.u(2);
+        let first = self.uop(op::SHIFT_RIGHT_LOGICAL, &[at, two]);
+        let count = self.uop(op::ARRAY_LENGTH, &[buffer, 0]);
+        let pointer = self.b.pointer(storage::STORAGE_BUFFER, self.t.u32);
+        let zero = self.u(0);
+        for i in 0..words {
+            let n = self.u(i);
+            let n = self.uop(op::I_ADD, &[first, n]);
+            // Buiten de buffer lezen geeft nul.
+            let inside = self.bop(op::U_LESS, &[n, count]);
+            let n = self.select(self.t.u32, inside, n, zero);
+            let p = self.b.op(op::ACCESS_CHAIN, pointer, &[buffer, zero, n]);
+            let v = self.uop(op::LOAD, &[p]);
+            let mut v = self.select(self.t.u32, inside, v, zero);
+            if kind < 4 {
+                let (three, mask) = (self.u(3), self.u(if kind < 2 { 3 } else { 2 }));
+                let byte = self.uop(op::BITWISE_AND, &[at, mask]);
+                let (at, len) = (self.uop(op::SHIFT_LEFT_LOGICAL, &[byte, three]), self.u(if kind < 2 { 8 } else { 16 }));
+                v = if kind & 1 != 0 {
+                    let i = self.as_i(v);
+                    let i = self.b.op(op::BIT_FIELD_S_EXTRACT, self.t.i32, &[i, at, len]);
+                    self.as_u(i)
+                } else {
+                    self.uop(op::BIT_FIELD_U_EXTRACT, &[v, at, len])
+                };
+            }
+            if (o & 255) + u64::from(i) < 255 {
+                self.set((o & 255) + u64::from(i), v);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_storage(&mut self, from: (u32, u32)) -> R<usize> {
+        let n = self.storages.len();
+        if n as u32 >= STAGE_BINDINGS - STORAGE_FIRST {
+            return Err("te veel opslagbuffers".into());
+        }
+        let array = self.b.ty(op::TYPE_RUNTIME_ARRAY, &[self.t.u32]);
+        let whole = self.b.ty(op::TYPE_STRUCT, &[array]);
+        if n == 0 {
+            self.b.decorate(array, &[decoration::ARRAY_STRIDE, 4]);
+            self.b.decorate(whole, &[decoration::BLOCK]);
+            self.b.decorate_member(whole, &[0, decoration::OFFSET, 0]);
+            self.b.decorate_member(whole, &[0, decoration::NON_WRITABLE]);
+        }
+        let v = self.b.variable(storage::STORAGE_BUFFER, whole);
+        self.bind(v, STORAGE_FIRST + n as u32);
+        self.storages.push(v);
+        self.info.storages.push(from);
+        Ok(n)
+    }
+
     // ---- In- en uitgangen ----
 
     /// Variabele voor een vaste in- of uitgang van Vulkan.
@@ -1831,7 +1924,7 @@ impl<'a> Translator<'a> {
             return Ok(i);
         }
         let i = self.info.textures.len();
-        if i as u32 + CONST_SLOTS as u32 >= STAGE_BINDINGS {
+        if i as u32 + CONST_SLOTS as u32 >= STORAGE_FIRST {
             return Err("te veel beelden".into());
         }
         let sampled = self.number(i);

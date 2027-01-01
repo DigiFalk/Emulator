@@ -153,6 +153,31 @@ fn graphics_chip_draws_a_cube() {
     near(612, 420, [160, 40, 20]);
 }
 
+/// De hoekpuntshader leest alles uit een opslagbuffer die elk beeld verandert; erop ligt een ASTC-textuur.
+#[test]
+fn graphics_chip_reads_storage_buffers_and_astc() {
+    let sd = tempfile::tempdir().unwrap();
+    for (count, tint) in [(3, [255, 255, 255]), (4, [255, 0, 0])] {
+        let mut machine = Machine::load_nro(include_bytes!("nx/data/buffer.nro"), sd.path().into()).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut watcher = Watcher { stop: &stop, left: count, last: None };
+        machine.run(&stop, &mut watcher).unwrap();
+        let gaps: Vec<_> = machine.gaps().collect();
+        if gaps.iter().any(|g| g.contains("3D-beeld kan niet")) && std::env::var("HRG_VULKAN_NEEDED").unwrap_or_default().is_empty() {
+            return;
+        }
+        assert_eq!(gaps, Vec::<&str>::new());
+        let frame = watcher.last.unwrap();
+        let at = |x: usize, y: usize| <[u8; 3]>::try_from(&frame.pixels[(y * 1280 + x) * 4..][..3]).unwrap();
+        // De eerste rij van de textuur ligt onderaan. Midden (320, 360) en (960, 360), 384 bij 288 beeldpunten
+        assert_eq!([at(100, 360), at(640, 360), at(320, 200)], [[0; 3]; 3]);
+        for (middle, tint) in [(320, [255; 3]), (960, tint)] {
+            let want = [[64, 0, 255], [255; 3], [255, 128, 0], [0, 255, 0]].map(|c| std::array::from_fn::<_, 3, _>(|i| if tint[i] == 0 { 0 } else { c[i] }));
+            assert_eq!([at(middle - 90, 290), at(middle + 90, 290), at(middle - 90, 430), at(middle + 90, 430)], want);
+        }
+    }
+}
+
 /// Klaarzetten verandert niets aan de uitkomst, en de helft van de beelden tonen vertraagt niets.
 #[test]
 fn prepared_and_limited_programs_behave_the_same() {

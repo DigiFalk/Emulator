@@ -26,6 +26,7 @@ pub struct Abilities {
     pub astc: bool,
     pub etc: bool,
     pub uniform_align: u64,
+    pub storage_align: u64,
     pub border_color: bool,
 }
 
@@ -84,6 +85,8 @@ pub struct Vulkan {
     memories: vk::PhysicalDeviceMemoryProperties,
     pub can: Abilities,
     pub name: String,
+    /// Hoelang er op de videokaart gewacht is.
+    pub waited: std::cell::Cell<std::time::Duration>,
     blocks: std::collections::HashMap<(u32, bool), Vec<Option<Block>>>,
     /// Bytes die nu voor beelden en buffers in gebruik zijn.
     pub in_use: u64,
@@ -182,6 +185,7 @@ impl Vulkan {
                 memories,
                 can,
                 name,
+                waited: Default::default(),
                 blocks: Default::default(),
                 in_use: 0,
                 timeline,
@@ -258,6 +262,7 @@ impl Vulkan {
                 astc: yes(has.texture_compression_astc_ldr),
                 etc: yes(has.texture_compression_etc2),
                 uniform_align: properties.limits.min_uniform_buffer_offset_alignment.max(16),
+                storage_align: properties.limits.min_storage_buffer_offset_alignment.max(16),
                 border_color: border,
             };
             let features = vk::PhysicalDeviceFeatures::default()
@@ -378,7 +383,7 @@ impl Vulkan {
     /// Buffer die de processor vult; `read` kiest geheugen dat ook snel terug te lezen is.
     pub fn buffer(&mut self, size: u64, read: bool) -> Result<Buffer> {
         use vk::{BufferUsageFlags as U, MemoryPropertyFlags as M};
-        let usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER;
+        let usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::UNIFORM_BUFFER | U::STORAGE_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER;
         let shared = M::HOST_VISIBLE | M::HOST_COHERENT;
         let wanted: &[M] = if read { &[shared | M::HOST_CACHED, shared] } else { &[shared | M::DEVICE_LOCAL, shared] };
         // SAFETY: de buffer wordt meteen aan geheugen gekoppeld dat groot genoeg is.
@@ -554,8 +559,11 @@ impl Vulkan {
             return Ok(());
         }
         let (semaphores, values) = ([self.timeline], [serial]);
+        let began = std::time::Instant::now();
         // SAFETY: de teller hoort bij dit apparaat.
-        unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values), 5_000_000_000) }
+        let result = unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values), 5_000_000_000) };
+        self.waited.set(self.waited.get() + began.elapsed());
+        result
     }
 
     pub fn descriptor_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet> {
@@ -564,7 +572,7 @@ impl Vulkan {
             let batch = &mut self.batches[self.now];
             if batch.set == batch.sets.len() {
                 let size = |ty| vk::DescriptorPoolSize { ty, descriptor_count: 4096 };
-                let sizes = [size(vk::DescriptorType::UNIFORM_BUFFER), size(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)];
+                let sizes = [size(vk::DescriptorType::UNIFORM_BUFFER), size(vk::DescriptorType::STORAGE_BUFFER), size(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)];
                 // SAFETY: gewone aanmaak.
                 batch.sets.push(unsafe { self.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1024).pool_sizes(&sizes), None)? });
             }

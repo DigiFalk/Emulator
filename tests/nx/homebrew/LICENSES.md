@@ -1,5 +1,6 @@
 `tests/nx/data/demo.nro` is gebouwd uit `demo.c` en `glue.c` (van ons), `tests/nx/data/cube.nro` uit `cube.c`,
-`glue.c` en `shaders/` (ook van ons). De shaders zijn omgezet met uam en staan als `shaders.h` in het programma.
+`glue.c` en `shaders/` (ook van ons), en `tests/nx/data/buffer.nro` net zo uit `buffer.c`. De shaders zijn omgezet met
+uam en staan als `shaders.h` en `buffer.h` in het programma.
 Ze bevatten code uit:
 
 ## libnx
@@ -14,7 +15,7 @@ THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH RE
 
 Verzameling van vrije licenties (BSD-achtig), zie `COPYING.NEWLIB`.
 
-## deko3d (alleen `cube.nro`)
+## deko3d (`cube.nro` en `buffer.nro`)
 
 Copyright (C) 2018-2020 fincs
 
