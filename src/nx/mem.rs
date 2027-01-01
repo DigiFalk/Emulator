@@ -301,9 +301,12 @@ impl Memory {
     }
 
     pub fn set_attr(&mut self, addr: u64, size: u64, mask: u64, value: u64) -> bool {
-        if !self.is_mapped(addr, size) || (mask | value) & !0xF != 0 {
+        // 0x10 zet de rechten vast (firmware 17 en later). Dat beveiligt het spel tegen zichzelf;
+        // wij nemen het aan zonder het af te dwingen.
+        if !self.is_mapped(addr, size) || (mask | value) & !0x1F != 0 {
             return false;
         }
+        let mask = mask & 0xF;
         for page in Self::pages(addr, size).unwrap() {
             self.table[page] = self.table[page] & !(mask << ATTR_SHIFT) | (value & mask) << ATTR_SHIFT;
         }
