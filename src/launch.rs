@@ -79,6 +79,8 @@ pub struct Session {
     pub pause: Arc<AtomicBool>,
     /// Alleen bij een spel dat tijdens het spelen van het netwerk leest.
     pub watch: Option<Arc<Watch>>,
+    /// Verslag voor als het spel vastzit of gestopt is.
+    pub report: Arc<Mutex<String>>,
 }
 
 /// Meer wachtende beelden bewaren we niet; dan is het venster bijvoorbeeld verborgen.
@@ -177,6 +179,8 @@ pub fn start_own(path: &Path, files: SwitchFiles, network: bool, fps: u32, wake:
     let mut link = Link { pause: pause.clone(), drift: drift.clone(), text: tx, frames: Arc::clone(&frames), pad: Arc::clone(&pad), stop: stop.clone(), wake };
     let done = progress.clone();
     let seen = watch.clone();
+    let report = Arc::<Mutex<String>>::default();
+    let written = report.clone();
     let result = std::thread::spawn(move || {
         let stop = link.stop.clone();
         let mut machine = load_switch(&path, &files, seen.map(|w| (w, stop.clone())))?;
@@ -188,16 +192,19 @@ pub fn start_own(path: &Path, files: SwitchFiles, network: bool, fps: u32, wake:
             (link.wake)();
             !stop.load(Ordering::Relaxed)
         });
-        let prepared = (machine.compiled(), start.elapsed());
+        let heading = format!(
+            "Holy Retro Grail {}\nProgramma: {name}\nVooraf vertaald: {} stukken code in {:.2} s\n",
+            env!("CARGO_PKG_VERSION"),
+            machine.compiled(),
+            start.elapsed().as_secs_f64(),
+        );
         done.store(RUNNING, Ordering::Relaxed);
-        let start = Instant::now();
-        let mut host = Loud { link: &mut link, volume: files.volume, speaker: None };
+        let mut host = Loud { link: &mut link, volume: files.volume, speaker: None, heading, report: written };
         let result = machine.run(&stop, &mut host).map_err(|e| e.to_string());
-        let sound = host.speaker.as_ref().map_or("niet gebruikt".into(), Speaker::report);
-        let _ = write_report(&name, &machine, prepared, start.elapsed(), &sound, &result);
+        host.save_report(&machine.report(), result.as_ref().map_or_else(String::as_str, |_| "goed afgesloten"));
         result
     });
-    Session { text, frames, progress, drift, pad, result, stop, pause, watch }
+    Session { text, frames, progress, drift, pad, result, stop, pause, watch, report }
 }
 
 /// Oude consoles lopen altijd op hun eigen tempo van 60 beelden per seconde.
@@ -258,7 +265,7 @@ pub fn start_retro(path: &Path, save: SaveFile, volume: u32, wake: impl Fn() + S
         let _ = report.write(&name, &result);
         result
     });
-    Session { text, frames, progress, drift, pad, result, stop, pause, watch: None }
+    Session { text, frames, progress, drift, pad, result, stop, pause, watch: None, report: Arc::default() }
 }
 
 /// Welke Switch-knoppen welke knop van een Game Boy indrukken. `L` en `R` heeft
@@ -381,6 +388,18 @@ struct Loud<'a, F> {
     link: &'a mut Link<F>,
     volume: u32,
     speaker: Option<Speaker>,
+    /// Regels die boven elk verslag staan.
+    heading: String,
+    report: Arc<Mutex<String>>,
+}
+
+impl<F: Fn()> Loud<'_, F> {
+    fn save_report(&mut self, text: &str, result: &str) {
+        let sound = self.speaker.as_ref().map_or("niet gebruikt".into(), Speaker::report);
+        let text = format!("{}Uitkomst: {result}\nGeluid: {sound}\n{text}", self.heading);
+        let _ = write_report(&text);
+        *self.report.lock().unwrap() = text;
+    }
 }
 
 impl<F: Fn()> nx::Host for Loud<'_, F> {
@@ -389,6 +408,10 @@ impl<F: Fn()> nx::Host for Loud<'_, F> {
     }
     fn frame(&mut self, frame: Frame) {
         self.link.frame(frame);
+    }
+    fn stuck(&mut self, report: String) {
+        self.save_report(&report, "bezig, maar er komen geen nieuwe beelden");
+        (self.link.wake)();
     }
     fn sound(&mut self, samples: &nx::audio::Chunk) {
         self.speaker.get_or_insert_with(|| Speaker::new(nx::audio::RATE as f64, self.volume)).push(samples);
@@ -451,23 +474,7 @@ fn play_retro<F: Fn()>(core: &mut dyn retro::Core, file: &SaveFile, volume: u32,
 }
 
 /// Bewaart wat er bij de laatste keer spelen gebeurde, om problemen te kunnen oplossen.
-fn write_report(name: &str, machine: &Machine, prepared: (u64, Duration), time: Duration, sound: &str, result: &Result<(), String>) -> io::Result<()> {
-    let secs = time.as_secs_f64().max(0.001);
-    let (shown, missed) = machine.shown();
-    let mut text = format!(
-        "Holy Retro Grail {}\nProgramma: {name}\nTijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nVooraf vertaald: {} stukken code in {:.2} s\nTijdens het spelen vertaald: {}\nBeelden gemaakt: {} ({:.1}/s)\nBeelden getoond: {shown} ({:.1}/s), niet op tijd: {missed}\nGeluid: {sound}\nUitkomst: {}\n",
-        env!("CARGO_PKG_VERSION"),
-        machine.instructions,
-        machine.instructions as f64 / secs / 1e6,
-        prepared.0,
-        prepared.1.as_secs_f64(),
-        machine.compiled() - prepared.0,
-        machine.frames(),
-        machine.frames() as f64 / secs,
-        shown as f64 / secs,
-        result.as_ref().map_or_else(String::as_str, |_| "goed afgesloten"),
-    );
-    machine.gaps().for_each(|gap| text.push_str(&format!("Ontbreekt nog: {gap}\n")));
+fn write_report(text: &str) -> io::Result<()> {
     let log = log_path();
     fs::create_dir_all(log.parent().unwrap_or(Path::new(".")))?;
     fs::write(log, text)

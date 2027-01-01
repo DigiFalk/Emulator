@@ -256,6 +256,8 @@ fn sound_matches_what_the_program_plays() {
     assert!(result.is_ok(), "{result:?}\n{}", ear.0);
     let gaps: Vec<_> = machine.gaps().collect();
     assert!(gaps.is_empty(), "{gaps:?}");
+    let report = machine.report();
+    assert!(report.contains("audren (mengtafel) 7") && report.contains("applet (Common) 9"), "{report}");
     // Eerst het losse geluid op 8000, dan de stem van 16000 op halve sterkte.
     let loud: Vec<_> = ear.1.iter().filter(|s| s[0] != 0.0).collect();
     assert_eq!(loud.len() / 100, 2 * 4800 / 100, "{}", loud.len());

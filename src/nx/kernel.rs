@@ -10,6 +10,7 @@ use super::gpu::Gpu;
 use super::input::{self, Pad};
 use super::ipc::{self, Message, Reply};
 use super::audio::{self, Audio};
+use super::trace::Calls;
 use super::fonts::Fonts;
 use super::game::Start;
 use super::mem::{self, Fault, Kind, Memory, PAGE, R, W, X};
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const PROCESS_ID: u64 = 0x51;
 pub const CLOCK_SOURCE: [u8; 16] = *b"DigiFalkEmulator";
 
-const CODE: u64 = 0x0800_0000;
+pub(super) const CODE: u64 = 0x0800_0000;
 const STACK_REGION: (u64, u64) = (0x2_0000_0000, 0x1_0000_0000);
 const ALIAS_REGION: (u64, u64) = (0x4_0000_0000, 0x4_0000_0000);
 const HEAP_REGION: (u64, u64) = (0x8_0000_0000, 0x2_0000_0000);
@@ -73,6 +74,9 @@ impl Event {
     pub fn set(&self, on: bool) {
         self.0.store(on, Ordering::Relaxed);
     }
+    pub(super) fn same(&self, other: &Event) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     pub fn is_set(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
@@ -85,9 +89,9 @@ pub struct Session {
 }
 
 #[derive(Clone)]
-struct ThreadRef {
+pub(super) struct ThreadRef {
     slot: usize,
-    id: u64,
+    pub(super) id: u64,
     /// Staat aan als de thread klaar is.
     done: Event,
 }
@@ -143,6 +147,11 @@ pub struct Os {
     started: Instant,
     /// Wat het programma vroeg en nog niet bestaat.
     gaps: BTreeSet<String>,
+    pub(super) calls: Calls,
+    /// Welke dienst welk sein uitgaf.
+    pub(super) origins: Vec<(Event, String)>,
+    /// De dienst die nu aan het werk is.
+    caller: String,
 }
 
 impl Os {
@@ -156,10 +165,24 @@ impl Os {
         }
     }
     pub fn event(&mut self, event: &Event) -> u32 {
+        if !self.caller.is_empty() && self.origins.len() < 500 && !self.origins.iter().any(|(known, _)| known.same(event)) {
+            self.origins.push((event.clone(), self.caller.clone()));
+        }
         self.add(Object::Event(event.clone()))
     }
     fn session(&mut self, service: Service) -> u32 {
         self.add(Object::Session(Arc::new(Mutex::new(Session { service, domain: None }))))
+    }
+    /// Geeft de opdracht aan de dienst en onthoudt wat er gevraagd is.
+    fn ask(&mut self, service: &Service, mem: &mut Memory, req: &ipc::Request) -> Result<Reply, u32> {
+        self.caller = match service {
+            Service::Sm if req.id == 1 => format!("open dienst {}", String::from_utf8_lossy(&req.u64(0).to_le_bytes()).trim_end_matches('\0')),
+            _ => format!("{} {}", service.label(), req.id),
+        };
+        let reply = service.call(self, mem, req);
+        let caller = std::mem::take(&mut self.caller);
+        self.calls.add(caller, reply.as_ref().err().copied().unwrap_or(0));
+        reply
     }
     pub fn next_message(&mut self) -> Option<u32> {
         let message = self.queue.pop_front();
@@ -181,6 +204,8 @@ impl Os {
 
 /// Verbinding met de buitenwereld: tekst, beeld en knoppen.
 pub trait Host {
+    /// Er komen al een tijdje geen nieuwe beelden; zie `Machine::report`.
+    fn stuck(&mut self, _report: String) {}
     fn text(&mut self, _bytes: &[u8]) {}
     fn frame(&mut self, _frame: Frame) {}
     /// Het volgende stukje geluid, `audio::RATE` monsters per seconde.
@@ -194,10 +219,16 @@ pub trait Host {
     }
 }
 
+/// Om de zoveel tijd kijken we of er nog beelden komen.
+const CHECK: Duration = Duration::from_secs(3);
+/// Berichten van het systeem aan het programma.
+const FOCUS_CHANGED: u32 = 15;
+const IN_FOREGROUND: u32 = 1;
+
 /// Zoveel geluid halen we hooguit in.
 const MAX_SOUND_LAG: Duration = Duration::from_millis(60);
 
-enum Wait {
+pub(super) enum Wait {
     Sleep,
     Objects(Vec<Object>),
     Lock { addr: u64 },
@@ -205,25 +236,25 @@ enum Wait {
     Address(u64),
 }
 
-enum State {
+pub(super) enum State {
     Created,
     Ready,
     Waiting { on: Wait, until: Option<Instant> },
 }
 
-struct Thread {
-    cpu: Cpu,
-    this: ThreadRef,
-    state: State,
-    priority: u32,
-    core: usize,
+pub(super) struct Thread {
+    pub(super) cpu: Cpu,
+    pub(super) this: ThreadRef,
+    pub(super) state: State,
+    pub(super) priority: u32,
+    pub(super) core: usize,
     mask: u64,
     last_run: u64,
     /// Eigen handle, zoals sloten die gebruiken.
     tag: u32,
     cancelled: bool,
     /// Door het programma zelf stilgezet.
-    paused: bool,
+    pub(super) paused: bool,
 }
 
 pub struct Machine {
@@ -231,9 +262,14 @@ pub struct Machine {
     pub instructions: u64,
     /// Vertaler; `None` als de processor of het systeem hem niet aankan.
     jit: Option<Jit>,
-    threads: Vec<Option<Thread>>,
+    pub(super) threads: Vec<Option<Thread>>,
     current: usize,
-    os: Os,
+    pub(super) os: Os,
+    /// Naam, begin en eind van elk deel van het programma.
+    pub(super) modules: Vec<(String, u64, u64)>,
+    pub(super) began: Option<Instant>,
+    /// Wanneer we weer kijken of er nog beelden komen, en hoeveel er toen waren.
+    next_check: (Instant, u64),
     core: usize,
     turn: u64,
     next_id: u64,
@@ -288,8 +324,9 @@ impl Machine {
             display: Display::default(),
             gpu: Gpu::default(),
             audio: Audio::default(),
-            messages: Event::new(false),
-            queue: VecDeque::new(),
+            messages: Event::new(true),
+            // Zo begint elk programma: het staat in beeld en krijgt de knoppen.
+            queue: VecDeque::from([FOCUS_CHANGED, IN_FOREGROUND]),
             sd,
             saves: None,
             program: start.id,
@@ -306,6 +343,9 @@ impl Machine {
             fatal: None,
             started: cpu.started,
             gaps: BTreeSet::new(),
+            calls: Calls::default(),
+            origins: Vec::new(),
+            caller: String::new(),
         };
         let mut machine = Self {
             mem,
@@ -314,6 +354,9 @@ impl Machine {
             threads: Vec::new(),
             current: 0,
             os,
+            modules: Vec::new(),
+            began: None,
+            next_check: (now, 0),
             core: 0,
             turn: 0,
             next_id: 1,
@@ -436,6 +479,8 @@ impl Machine {
 
     /// Draait tot het programma klaar is, `stop` waar wordt of er iets misgaat.
     pub fn run(&mut self, stop: &AtomicBool, host: &mut impl Host) -> Result<(), Error> {
+        let now = Instant::now();
+        (self.began, self.next_check) = (Some(now), (now + CHECK, 0));
         while !stop.load(Ordering::Relaxed) {
             self.timers(host)?;
             let Some(slot) = self.pick() else {
@@ -517,6 +562,12 @@ impl Machine {
     /// Schermverversing, invoer, en threads waarvan het wachten voorbij is.
     fn timers(&mut self, host: &mut impl Host) -> Result<(), Error> {
         let now = Instant::now();
+        if now >= self.next_check.0 {
+            if self.frames() == self.next_check.1 {
+                host.stuck(self.report());
+            }
+            self.next_check = (now + CHECK, self.frames());
+        }
         if now >= self.next_input {
             self.next_input = now + INPUT;
             input::update(&mut self.mem, &self.os.input_pages, self.samples, &host.pad());
@@ -1158,7 +1209,7 @@ impl Machine {
             }
             Message::Request(req) => {
                 let service = guard.service.clone();
-                let mut reply = service.call(os, mem, &req);
+                let mut reply = os.ask(&service, mem, &req);
                 if let Ok(reply) = &mut reply {
                     for service in std::mem::take(&mut reply.services) {
                         reply.moved.push(os.session(service));
@@ -1170,7 +1221,7 @@ impl Machine {
                 let index = (object as usize).wrapping_sub(1);
                 let service = guard.domain.as_ref().and_then(|d| d.get(index).cloned().flatten());
                 let mut reply = match service {
-                    Some(service) => service.call(os, mem, &request),
+                    Some(service) => os.ask(&service, mem, &request),
                     None => Err(NO_OBJECT),
                 };
                 let mut objects = Vec::new();

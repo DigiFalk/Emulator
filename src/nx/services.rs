@@ -131,6 +131,35 @@ impl Service {
         }
     }
 
+    /// Naam met het onderdeel erbij, voor het verslag.
+    pub fn label(&self) -> String {
+        let part = match self {
+            Self::Applet(kind) => format!(" ({kind:?})"),
+            // Alleen de naam, niet de gegevens erin.
+            Self::System(part) => format!(" ({})", format!("{part:?}").split('(').next().unwrap_or_default()),
+            Self::ApmSession | Self::Clock | Self::SteadyClock | Self::TimeZone | Self::HidResource | Self::Vibration | Self::ViDisplay | Self::ViSystem => {
+                let part = match self {
+                    Self::ApmSession => "sessie",
+                    Self::Clock => "klok",
+                    Self::SteadyClock => "vaste klok",
+                    Self::TimeZone => "tijdzone",
+                    Self::HidResource => "geheugen",
+                    Self::Vibration => "trillen",
+                    Self::ViDisplay => "scherm",
+                    _ => "systeem",
+                };
+                format!(" ({part})")
+            }
+            Self::FileSystem(_) => " (schijf)".into(),
+            Self::File(..) => " (bestand)".into(),
+            Self::Directory(_) => " (map)".into(),
+            Self::Storage(_) => " (gegevens)".into(),
+            Self::Audio(part) => part.detail().into(),
+            _ => String::new(),
+        };
+        format!("{}{part}", self.name())
+    }
+
     pub fn call(&self, os: &mut Os, mem: &mut Memory, req: &Request) -> Answer {
         let known = match self {
             Self::Sm => sm(os, req),
@@ -178,13 +207,7 @@ impl Service {
             }
         };
         known.unwrap_or_else(|| {
-            let kind = match self {
-                Self::Applet(kind) => format!(" ({kind:?})"),
-                // Alleen de naam, niet de gegevens erin.
-                Self::System(part) => format!(" ({})", format!("{part:?}").split('(').next().unwrap_or_default()),
-                _ => String::new(),
-            };
-            os.missing(format!("dienst {}{kind}, opdracht {}", self.name(), req.id));
+            os.missing(format!("dienst {}, opdracht {}", self.label(), req.id));
             Err(UNKNOWN_COMMAND)
         })
     }

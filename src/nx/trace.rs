@@ -1,0 +1,114 @@
+//! Verslag van wat een programma doet en waar het op wacht, om te zien wat er nog ontbreekt.
+//! Er komen nooit gegevens van het spel of van de gebruiker in, alleen namen, nummers en adressen.
+
+use super::kernel::{Machine, Object, State, Wait};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+/// Zoveel verschillende aanroepen tonen we, de laatste onderaan.
+const SHOWN: usize = 60;
+const DEPTH: usize = 10;
+
+#[derive(Default)]
+pub struct Calls {
+    /// Per soort aanroep: hoe vaak, en wanneer voor het laatst.
+    seen: HashMap<(String, u32), (u64, u64)>,
+    turn: u64,
+}
+
+impl Calls {
+    pub fn add(&mut self, what: String, result: u32) {
+        self.turn += 1;
+        if self.seen.len() < 2000 || self.seen.contains_key(&(what.clone(), result)) {
+            let entry = self.seen.entry((what, result)).or_default();
+            *entry = (entry.0 + 1, self.turn);
+        }
+    }
+
+    fn list(&self, out: &mut String) {
+        let mut all: Vec<_> = self.seen.iter().collect();
+        all.sort_by_key(|(_, (_, last))| *last);
+        for ((what, result), (count, _)) in &all[all.len().saturating_sub(SHOWN)..] {
+            let _ = write!(out, "  {count:>7}x {what}");
+            let _ = if *result == 0 { writeln!(out) } else { writeln!(out, " -> fout {result:#x}") };
+        }
+    }
+}
+
+impl Machine {
+    fn place(&self, addr: u64) -> String {
+        match self.modules.iter().rev().find(|(_, start, end)| (*start..*end).contains(&addr)) {
+            Some((name, start, _)) => format!("{name}+{:#x}", addr - start),
+            None => format!("{addr:#x}"),
+        }
+    }
+
+    /// De functies die elkaar aanriepen, via de keten van stapelkaders.
+    fn path(&mut self, pc: u64, lr: u64, mut frame: u64) -> String {
+        let mut out = vec![self.place(pc), self.place(lr)];
+        while out.len() < DEPTH && frame != 0 && frame.is_multiple_of(8) {
+            let (Ok(next), Ok(back)) = (self.mem.read(frame), self.mem.read(frame.wrapping_add(8))) else { break };
+            let (next, back) = (u64::from_le_bytes(next), u64::from_le_bytes(back));
+            if back == 0 || next <= frame {
+                break;
+            }
+            if back != lr {
+                out.push(self.place(back));
+            }
+            frame = next;
+        }
+        out.join(" < ")
+    }
+
+    /// Alles wat helpt om te zien waarom een programma niet verder komt.
+    pub fn report(&mut self) -> String {
+        let secs = self.began.map_or(0.0, |t| t.elapsed().as_secs_f64()).max(0.001);
+        let (shown, missed) = self.shown();
+        let mut out = format!(
+            "Tijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nVertaald: {} stukken code\nBeelden gemaakt: {} ({:.1}/s)\nBeelden getoond: {shown} ({:.1}/s), niet op tijd: {missed}\n",
+            self.instructions,
+            self.instructions as f64 / secs / 1e6,
+            self.compiled(),
+            self.frames(),
+            self.frames() as f64 / secs,
+            shown as f64 / secs,
+        );
+        self.gaps().for_each(|gap| {
+            let _ = writeln!(out, "Ontbreekt nog: {gap}");
+        });
+        let _ = writeln!(out, "Threads:");
+        for slot in 0..self.threads.len() {
+            let Some(thread) = &self.threads[slot] else { continue };
+            let doing = match &thread.state {
+                _ if thread.paused => "stilgezet".into(),
+                State::Created => "nog niet gestart".into(),
+                State::Ready => "bezig".into(),
+                State::Waiting { on, until } => {
+                    let what = match on {
+                        Wait::Sleep => "slaapt".into(),
+                        Wait::Lock { .. } => "wacht op een slot".into(),
+                        Wait::Condition { .. } => "wacht op een conditie".into(),
+                        Wait::Address(_) => "wacht op een adres".into(),
+                        Wait::Objects(list) => format!("wacht op {}", list.iter().map(|o| self.what(o)).collect::<Vec<_>>().join(", ")),
+                    };
+                    what + if until.is_some() { " (met tijdslimiet)" } else { "" }
+                }
+            };
+            let (id, priority, core, pc, lr, frame) = (thread.this.id, thread.priority, thread.core, thread.cpu.pc, thread.cpu.x[30], thread.cpu.x[29]);
+            let path = self.path(pc, lr, frame);
+            let _ = writeln!(out, "  {id} (belang {priority}, kern {core}): {doing}\n      {path}");
+        }
+        out.push_str("Laatste soorten aanroepen:\n");
+        self.os.calls.list(&mut out);
+        out
+    }
+
+    fn what(&self, object: &Object) -> String {
+        match object {
+            Object::Thread(t) => format!("thread {}", t.id),
+            Object::Event(e) => self.os.origins.iter().find(|(known, _)| known.same(e)).map_or("een eigen sein".into(), |(_, from)| format!("sein van {from}")),
+            Object::Session(_) => "een dienst".into(),
+            _ => "iets anders".into(),
+        }
+    }
+}

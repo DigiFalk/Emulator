@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use browse::Browse;
 use buttons::{button as pad_button, Mark};
 use look::{title_font, Decor, Look, DARK};
@@ -46,6 +46,9 @@ struct Own {
     session: Option<launch::Session>,
     text: String,
     status: String,
+    /// Zie `launch::Session::report`.
+    report: Arc<Mutex<String>>,
+    copied: bool,
     picture: Option<egui::TextureHandle>,
     pacer: Pacer,
     /// Om de cover op het laadscherm te tonen.
@@ -418,6 +421,8 @@ impl App {
             self.remember(original);
             self.session = Some(Own {
                 name: game.name.clone(),
+                report: session.report.clone(),
+                copied: false,
                 session: Some(session),
                 text: String::new(),
                 status: "Bezig…".into(),
@@ -508,8 +513,10 @@ impl App {
         }
         if let Some(own) = &self.session {
             // Tijdens het spelen zijn alle knoppen voor het spel; afsluiten gaat in `play`.
-            if own.session.is_none() && action == Action::Back {
-                self.close_session();
+            match action {
+                Action::Back if own.session.is_none() => self.close_session(),
+                Action::SwitchEngine if own.picture.is_none() || own.session.is_none() => self.copy_report(ctx),
+                _ => {}
             }
             return;
         }
@@ -704,6 +711,20 @@ impl App {
         ui.label(RichText::new(&own.name).size(26.0).strong());
         ui.label(RichText::new(&own.status).color(if own.session.is_some() { look.muted } else { look.warn }));
         ui.add_space(10.0);
+        let report = own.report.lock().unwrap().clone();
+        let mut copy = false;
+        if !report.is_empty() {
+            if own.session.is_some() {
+                ui.label(RichText::new("Het spel draait, maar maakt nog geen beeld. In dit verslag staat waar het op wacht.").color(look.muted));
+            }
+            ui.horizontal(|ui| {
+                copy = pad_button(ui, "Verslag kopiëren", &self.hint(buttons::WEST), look).clicked();
+                if own.copied {
+                    ui.label(RichText::new("Gekopieerd. Je kunt het nu plakken.").color(look.muted));
+                }
+            });
+            ui.add_space(6.0);
+        }
         let close = if own.session.is_some() {
             let marks = self.hint(buttons::SELECT).into_iter().filter(|m| !matches!(m, Mark::Key(_))).chain(self.hint(buttons::START));
             pad_button(ui, "Stoppen", &marks.collect::<Vec<_>>(), look).clicked()
@@ -711,11 +732,25 @@ impl App {
             pad_button(ui, "Terug", &self.hint(buttons::EAST), look).clicked()
         };
         ui.add_space(10.0);
-        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(report.is_empty()).show(ui, |ui| {
             ui.label(RichText::new(&own.text).monospace().size(16.0));
+            ui.label(RichText::new(&report).monospace().size(13.0).color(look.muted));
         });
+        if copy {
+            self.copy_report(ui.ctx());
+        }
         if close {
             self.close_session();
+        }
+    }
+
+    /// Het verslag gaat alleen naar het klembord; versturen doet de gebruiker zelf.
+    fn copy_report(&mut self, ctx: &egui::Context) {
+        let Some(own) = &mut self.session else { return };
+        let text = own.report.lock().unwrap().clone();
+        if !text.is_empty() {
+            ctx.copy_text(text);
+            own.copied = true;
         }
     }
 

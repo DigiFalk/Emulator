@@ -17,6 +17,7 @@ pub mod nca;
 mod services;
 pub mod simd;
 mod system;
+mod trace;
 
 pub use display::Frame;
 pub use game::Game;
@@ -115,8 +116,9 @@ impl Machine {
         let mut machine = Machine::new(game.start, sd, game.romfs);
         machine.save_to(saves);
         let mut base = 0;
-        for (_, module) in game.modules {
+        for (name, module) in game.modules {
             let end = module[2].offset + module[2].size;
+            machine.modules.push((name, kernel::CODE + base, kernel::CODE + base + end));
             for (segment, perm) in module.into_iter().zip(kernel::SEGMENTS) {
                 if !machine.load_segment(base + segment.offset, &segment.data, segment.size, perm) {
                     return Err(Error::BadFile("het programma past niet in het geheugen"));

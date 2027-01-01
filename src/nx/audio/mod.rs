@@ -226,6 +226,15 @@ impl Part {
         }
     }
 
+    pub fn detail(&self) -> &'static str {
+        match self {
+            Self::Output(_) => " (uitgang)",
+            Self::Renderer(_) => " (mengtafel)",
+            Self::Device => " (apparaat)",
+            _ => "",
+        }
+    }
+
     pub fn call(&self, os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
         Some(match (self, req.id) {
             (Self::Outputs, 0 | 2) => names(mem, req, &[b"DeviceOut"]),
