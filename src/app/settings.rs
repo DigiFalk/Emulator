@@ -77,6 +77,7 @@ impl Page {
 enum Row {
     Open(Page),
     Fullscreen,
+    Fps,
     Look,
     View,
     Covers,
@@ -108,7 +109,7 @@ impl App {
 
     fn rows(&self, page: Page) -> Vec<Row> {
         match page {
-            Page::Main => vec![Row::Fullscreen, Row::Look, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
+            Page::Main => vec![Row::Fullscreen, Row::Fps, Row::Look, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
             Page::Folders => {
                 let folders = (0..self.config.folders.len()).map(Row::Folder);
                 std::iter::once(Row::Root).chain(folders).chain([Row::AddFolder]).collect()
@@ -167,6 +168,10 @@ impl App {
                 }
             }
             Row::Fullscreen => self.toggle_fullscreen(ctx),
+            Row::Fps => {
+                self.config.fps = if self.config.fps >= 60 { 30 } else { 60 };
+                self.save();
+            }
             Row::Look => {
                 self.config.look = self.config.look.next();
                 ctx.set_theme(self.config.look.preference());
@@ -386,6 +391,7 @@ impl App {
                 let (title, value): (String, String) = match *row {
                     Row::Open(page) => (page.title().into(), "›".into()),
                     Row::Fullscreen => ("Beeld (F11)".into(), if full { "volledig scherm" } else { "venster met taakbalk" }.into()),
+                    Row::Fps => ("Beelden per seconde (Switch)".into(), if self.config.fps >= 60 { "hooguit 60" } else { "30, in een vast ritme" }.into()),
                     Row::Look => ("Uitstraling".into(), self.config.look.name().into()),
                     Row::View => ("Weergave van games".into(), if self.config.carousel { "3D-hoesjes" } else { "tegels" }.into()),
                     Row::Covers => ("Covers van internet".into(), if self.config.online_covers { "aan" } else { "uit" }.into()),

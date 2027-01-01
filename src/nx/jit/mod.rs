@@ -18,15 +18,21 @@ pub use block::Jit;
 
 /// Op andere processors blijft de interpreter het werk doen.
 #[cfg(not(target_arch = "x86_64"))]
-pub struct Jit(std::convert::Infallible);
+pub struct Jit {
+    never: std::convert::Infallible,
+    pub compiled: u64,
+}
 
 #[cfg(not(target_arch = "x86_64"))]
 impl Jit {
     pub fn new() -> Option<Self> {
         None
     }
+    pub fn prepare(&mut self, _: &mut super::mem::Memory, _: u64, _: (u64, u64), _: impl FnMut(f32) -> bool) {
+        match self.never {}
+    }
     pub fn run(&mut self, _: &mut super::cpu::Cpu, _: &mut super::mem::Memory, _: u64) -> (u64, Option<super::cpu::Stop>) {
-        match self.0 {}
+        match self.never {}
     }
 }
 

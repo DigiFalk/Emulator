@@ -101,6 +101,28 @@ fn homebrew_runs_with_picture_and_input() {
     assert_eq!(machine.gaps().collect::<Vec<_>>(), Vec::<&str>::new());
 }
 
+/// Klaarzetten verandert niets aan de uitkomst, en de helft van de beelden tonen vertraagt niets.
+#[test]
+fn prepared_and_limited_programs_behave_the_same() {
+    for nro in [&include_bytes!("nx/data/program-O0.nro")[..], include_bytes!("nx/data/program-O3.nro")] {
+        let mut machine = load(nro).unwrap();
+        machine.prepare(|_| true);
+        let before = machine.compiled();
+        let mut out = Vec::new();
+        machine.run(&AtomicBool::new(false), &mut Text(|t: &[u8]| out.extend_from_slice(t))).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), include_str!("nx/data/program.txt"));
+        assert!(machine.compiled() - before <= before / 20 + 5, "{} van {before}", machine.compiled() - before);
+    }
+    let sd = tempfile::tempdir().unwrap();
+    let mut machine = Machine::load_nro(include_bytes!("nx/data/demo.nro"), sd.path().into()).unwrap();
+    machine.limit_fps(30);
+    machine.prepare(|_| true);
+    let mut player = Player::default();
+    machine.run(&AtomicBool::new(false), &mut player).unwrap();
+    assert!(player.text.ends_with("tot ziens\n"));
+    assert!(machine.shown().0 <= machine.frames(), "{:?} van {}", machine.shown(), machine.frames());
+}
+
 #[test]
 fn broken_files_give_errors() {
     let good = include_bytes!("nx/data/program-O2.nro");

@@ -12,6 +12,7 @@ use crate::launch;
 use crate::library::{self, Game, Shelves};
 use crate::nx::display::{HEIGHT, WIDTH};
 use crate::nx::input::button;
+use crate::pacer::Pacer;
 use crate::storage;
 use crate::systems::System;
 use eframe::egui::{self, vec2, Align, Color32, FontId, Key, Layout, RichText};
@@ -40,6 +41,12 @@ struct Own {
     text: String,
     status: String,
     picture: Option<egui::TextureHandle>,
+    pacer: Pacer,
+    /// Om de cover op het laadscherm te tonen.
+    system: &'static str,
+    game: Game,
+    /// Sinds wanneer het programma zelf draait.
+    running: Option<Instant>,
     /// Waar het beeld op het scherm staat, voor aanraking.
     area: egui::Rect,
 }
@@ -53,6 +60,9 @@ struct Copying {
 
 /// Samen ingedrukt: terug naar de spellenlijst.
 const LEAVE: u64 = button::PLUS | button::MINUS;
+
+/// Zo lang blijft het laadscherm staan als het programma nog niets laat zien.
+const FIRST_PICTURE: Duration = Duration::from_secs(20);
 
 const MAX_TEXT: usize = 64 * 1024;
 
@@ -225,15 +235,19 @@ impl App {
         let original = game.path.clone();
         if launch::own_core(system) {
             let ctx = ctx.clone();
-            match launch::start_own(path, self.config.switch_sd_dir(), move || ctx.request_repaint()) {
+            match launch::start_own(path, self.config.switch_sd_dir(), self.config.fps, move || ctx.request_repaint()) {
                 Ok(session) => {
                     self.remember(original);
                     self.session = Some(Own {
-                        name: game.name,
+                        name: game.name.clone(),
                         session: Some(session),
                         text: String::new(),
                         status: "Bezig…".into(),
                         picture: None,
+                        pacer: Pacer::new(self.config.fps),
+                        system: system.id,
+                        game,
+                        running: None,
                         area: egui::Rect::NOTHING,
                     });
                 }
@@ -343,7 +357,17 @@ impl App {
             });
         });
         *session.pad.lock().unwrap() = pad;
-        if let Some(frame) = session.frame.lock().unwrap().take() {
+        if own.running.is_none() && session.progress.load(Ordering::Relaxed) == launch::RUNNING {
+            own.running = Some(Instant::now());
+        }
+        let frame = {
+            let mut frames = session.frames.lock().unwrap();
+            let count = own.pacer.step(Instant::now(), frames.len());
+            session.drift.store(own.pacer.drift(), Ordering::Relaxed);
+            let newest = frames.drain(..count).next_back();
+            newest
+        };
+        if let Some(frame) = frame {
             let image = egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.pixels);
             match &mut own.picture {
                 Some(picture) => picture.set(image, egui::TextureOptions::LINEAR),
@@ -385,7 +409,45 @@ impl App {
             ui.painter().image(picture.id(), own.area, uv, Color32::WHITE);
             return;
         }
+        let wait = own.running.is_none_or(|t| t.elapsed() < FIRST_PICTURE);
+        if own.session.is_some() && own.text.is_empty() && wait {
+            return self.loading_view(ui);
+        }
         egui::Frame::new().inner_margin(24).show(ui, |ui| self.session_text(ui));
+    }
+
+    /// Terwijl de kern alles klaarzet: de cover, de naam en hoe ver hij is.
+    fn loading_view(&mut self, ui: &mut egui::Ui) {
+        self.covers.poll(ui.ctx());
+        let look = self.look;
+        self.decor.paint(ui, look);
+        let Some(own) = &self.session else { return };
+        let Some(session) = &own.session else { return };
+        let (part, step) = match own.running {
+            None => (session.progress.load(Ordering::Relaxed).min(1000) as f32 / 1000.0, "Code vooraf vertalen"),
+            Some(_) => (1.0, "Wachten op de eerste beelden"),
+        };
+        let full = ui.max_rect();
+        let space = vec2(full.width() * 0.6, full.height() * 0.5);
+        let mut y = full.top() + full.height() * 0.12;
+        if let Some(cover) = self.covers.get(own.system, &own.game) {
+            let size = cover.resolution_vec2();
+            let size = size * (space.x / size.x).min(space.y / size.y);
+            let rect = egui::Rect::from_min_size(egui::pos2(full.center().x - size.x / 2.0, y), size);
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            ui.painter().image(cover.id(), rect, uv, Color32::WHITE);
+            y = rect.bottom();
+        } else {
+            y = y.max(full.center().y - 60.0);
+        }
+        let center = |y: f32| egui::pos2(full.center().x, y);
+        let galley = ui.painter().layout(own.name.clone(), title_font(30.0), look.title, full.width() * 0.8);
+        let bar = egui::Rect::from_center_size(center(y + 30.0 + galley.size().y + 30.0), vec2(full.width().min(900.0) * 0.5, 6.0));
+        ui.painter().galley(center(y + 30.0) - vec2(galley.size().x / 2.0, 0.0), galley, look.title);
+        ui.painter().rect_filled(bar, 3, look.lift);
+        let filled = egui::Rect::from_min_size(bar.min, vec2(bar.width() * part, bar.height()));
+        ui.painter().rect_filled(filled, 3, look.gold);
+        ui.painter().text(bar.center_bottom() + vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, step, FontId::proportional(17.0), look.muted);
     }
 
     fn session_text(&mut self, ui: &mut egui::Ui) {
@@ -527,8 +589,13 @@ impl eframe::App for App {
         self.poll_game(ctx);
         self.play(ctx);
         self.poll_session();
-        if self.session.as_ref().is_some_and(|s| s.session.is_some()) {
-            ctx.request_repaint_after(Duration::from_millis(8));
+        if let Some(own) = self.session.as_ref().filter(|s| s.session.is_some()) {
+            // Elke verversing van het scherm meedoen. Wacht het scherm niet op ons, dan zelf wachten.
+            if own.pacer.refresh() < Duration::from_millis(3) {
+                ctx.request_repaint_after(Duration::from_millis(3));
+            } else {
+                ctx.request_repaint();
+            }
         }
         self.poll_import(ctx);
         let mut actions: Vec<Action> = self.pad.try_iter().collect();

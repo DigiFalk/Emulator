@@ -60,7 +60,12 @@ pub struct Display {
     /// Staat aan zolang er een vrije buffer is.
     pub free: Event,
     pub vsync: Event,
+    /// Beelden die het programma maakte.
     pub frames: u64,
+    /// Gekozen beeld dat nog niet is doorgegeven.
+    fresh: Option<usize>,
+    pub shown: u64,
+    pub missed: u64,
 }
 
 pub const WIDTH: u32 = 1280;
@@ -88,6 +93,9 @@ impl Default for Display {
             free: Event::new(false),
             vsync: Event::new(false),
             frames: 0,
+            fresh: None,
+            shown: 0,
+            missed: 0,
         }
     }
 }
@@ -205,24 +213,37 @@ impl Display {
         Some([body, 16, 0, 16 + body].iter().chain(&out).flat_map(|v| v.to_le_bytes()).collect())
     }
 
-    /// Wordt 60 keer per seconde aangeroepen; geeft een nieuw beeld als dat er is.
-    pub fn refresh(&mut self, mem: &mut Memory) -> Option<Result<Frame, String>> {
+    /// Wordt 60 keer per seconde aangeroepen. `due` is hoe vaak er sinds de vorige keer een beeld
+    /// getoond had moeten worden; dan krijg je het nieuwste, als dat er is.
+    pub fn refresh(&mut self, mem: &mut Memory, due: u64) -> Option<Result<Frame, String>> {
         self.vsync.set(true);
         if self.hold > 0 {
             self.hold -= 1;
+        } else if let Some(next) = self.queue.pop_front() {
+            self.show(next);
+        }
+        if due == 0 {
             return None;
         }
-        let next = self.queue.pop_front()?;
+        let slot = self.fresh.take().map(|s| self.slots[s]).filter(|s| s.state == State::Shown);
+        if self.shown > 0 {
+            self.missed += due - slot.is_some() as u64;
+        }
+        let slot = slot?;
+        self.shown += 1;
+        Some(self.pixels(&slot, mem))
+    }
+
+    fn show(&mut self, next: usize) {
         for s in self.slots.iter_mut().filter(|s| s.state == State::Shown) {
             s.state = State::Free;
         }
         let slot = &mut self.slots[next];
         slot.state = State::Shown;
         self.hold = slot.interval.clamp(1, 8) - 1;
-        let slot = *slot;
+        self.fresh = Some(next);
         self.update_free();
         self.frames += 1;
-        Some(self.pixels(&slot, mem))
     }
 
     fn pixels(&self, slot: &Slot, mem: &mut Memory) -> Result<Frame, String> {

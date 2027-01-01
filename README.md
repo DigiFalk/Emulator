@@ -34,6 +34,9 @@ keys, BIOS of games. Die komen altijd van de gebruiker zelf, van eigen hardware 
 | Systeemaanroepen en threads | wat eenvoudige homebrew nodig heeft |
 | Diensten (bestanden, invoer, scherm, klok) | de basis; de rest wordt gemeld in het logboek |
 | Beeld dat het programma zelf tekent | werkt; het testprogramma (1280x720, elk beeldpunt door de processor) haalt 57 beelden per seconde op een servercore van 2,6 GHz, met de interpreter 5 |
+| Vast beeldritme: standaard 30 beelden per seconde, altijd even lang in beeld (`src/pacer.rs`) | werkt |
+| Laadscherm: code vooraf vertalen en beelden op voorraad | werkt |
+| Shaders vooraf omzetten | komt samen met de grafische chip |
 | Grafische chip naar Vulkan | nog niet |
 | Geluid | nog niet |
 | Processorkernen tegelijk laten draaien (nu doet één kern van de pc het werk van alle Switch-kernen) | nog niet |

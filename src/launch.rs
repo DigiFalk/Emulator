@@ -8,7 +8,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -53,16 +54,25 @@ fn check_switch(path: &Path) -> Result<(), String> {
 /// Een programma dat in onze eigen kern draait.
 pub struct Session {
     pub text: Receiver<String>,
-    /// Het nieuwste beeld; een beeld dat het scherm niet haalt wordt overschreven.
-    pub frame: Arc<Mutex<Option<Frame>>>,
+    /// Beelden die nog getoond moeten worden, oudste eerst.
+    pub frames: Arc<Mutex<VecDeque<Frame>>>,
+    /// Hoeveel duizendsten van het voorbereiden klaar zijn; `RUNNING` als het programma draait.
+    pub progress: Arc<AtomicU32>,
+    /// Zie `Pacer::drift`.
+    pub drift: Arc<AtomicI32>,
     pub pad: Arc<Mutex<Pad>>,
     pub result: JoinHandle<Result<(), String>>,
     pub stop: Arc<AtomicBool>,
 }
 
+/// Meer wachtende beelden bewaren we niet; dan is het venster bijvoorbeeld verborgen.
+const MAX_WAITING: usize = 4;
+pub const RUNNING: u32 = u32::MAX;
+
 struct Link<F> {
     text: SyncSender<String>,
-    frame: Arc<Mutex<Option<Frame>>>,
+    frames: Arc<Mutex<VecDeque<Frame>>>,
+    drift: Arc<AtomicI32>,
     pad: Arc<Mutex<Pad>>,
     stop: Arc<AtomicBool>,
     wake: F,
@@ -81,43 +91,70 @@ impl<F: Fn()> nx::Host for Link<F> {
         (self.wake)();
     }
     fn frame(&mut self, frame: Frame) {
-        *self.frame.lock().unwrap() = Some(frame);
+        let mut frames = self.frames.lock().unwrap();
+        if frames.len() == MAX_WAITING {
+            frames.pop_front();
+        }
+        frames.push_back(frame);
+        drop(frames);
         (self.wake)();
+    }
+    fn drift(&mut self) -> i32 {
+        self.drift.load(Ordering::Relaxed)
     }
     fn pad(&mut self) -> Pad {
         *self.pad.lock().unwrap()
     }
 }
 
-/// `sd` is de map die het programma als geheugenkaart ziet.
-pub fn start_own(path: &Path, sd: PathBuf, wake: impl Fn() + Send + 'static) -> Result<Session, String> {
+/// `sd` is de map die het programma als geheugenkaart ziet, `fps` het hoogste aantal beelden.
+pub fn start_own(path: &Path, sd: PathBuf, fps: u32, wake: impl Fn() + Send + 'static) -> Result<Session, String> {
     check_switch(path)?;
-    let file = fs::read(path).map_err(|e| format!("Bestand is niet leesbaar: {e}"))?;
-    let mut machine = Machine::load_nro(&file, sd).map_err(|e| e.to_string())?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let (path, name) = (path.to_path_buf(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
     // Begrensd, zodat een programma dat eindeloos schrijft het geheugen niet vult.
     let (tx, text) = sync_channel(256);
-    let (frame, pad, stop) = (Arc::default(), Arc::default(), Arc::new(AtomicBool::new(false)));
-    let mut link = Link { text: tx, frame: Arc::clone(&frame), pad: Arc::clone(&pad), stop: stop.clone(), wake };
+    let (frames, pad, stop, progress) = (Arc::default(), Arc::default(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+    let drift = Arc::new(AtomicI32::new(0));
+    let mut link = Link { drift: drift.clone(), text: tx, frames: Arc::clone(&frames), pad: Arc::clone(&pad), stop: stop.clone(), wake };
+    let done = progress.clone();
     let result = std::thread::spawn(move || {
+        let stop = link.stop.clone();
+        let file = fs::read(path).map_err(|e| format!("Bestand is niet leesbaar: {e}"))?;
+        let mut machine = Machine::load_nro(&file, sd).map_err(|e| e.to_string())?;
+        drop(file);
+        machine.limit_fps(fps);
+        // Alles wat vooraf kan gebeurt hier, zodat het spel er straks niet op hoeft te wachten.
         let start = Instant::now();
-        let result = machine.run(&link.stop.clone(), &mut link).map_err(|e| e.to_string());
-        let _ = write_report(&name, &machine, start.elapsed(), &result);
+        machine.prepare(|part| {
+            done.store((part * 1000.0) as u32, Ordering::Relaxed);
+            (link.wake)();
+            !stop.load(Ordering::Relaxed)
+        });
+        let prepared = (machine.compiled(), start.elapsed());
+        done.store(RUNNING, Ordering::Relaxed);
+        let start = Instant::now();
+        let result = machine.run(&stop, &mut link).map_err(|e| e.to_string());
+        let _ = write_report(&name, &machine, prepared, start.elapsed(), &result);
         result
     });
-    Ok(Session { text, frame, pad, result, stop })
+    Ok(Session { text, frames, progress, drift, pad, result, stop })
 }
 
 /// Bewaart wat er bij de laatste keer spelen gebeurde, om problemen te kunnen oplossen.
-fn write_report(name: &str, machine: &Machine, time: Duration, result: &Result<(), String>) -> io::Result<()> {
+fn write_report(name: &str, machine: &Machine, prepared: (u64, Duration), time: Duration, result: &Result<(), String>) -> io::Result<()> {
     let secs = time.as_secs_f64().max(0.001);
+    let (shown, missed) = machine.shown();
     let mut text = format!(
-        "Holy Retro Grail {}\nProgramma: {name}\nTijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nBeelden: {} ({:.1}/s)\nUitkomst: {}\n",
+        "Holy Retro Grail {}\nProgramma: {name}\nTijd: {secs:.1} s\nInstructies: {} ({:.0} miljoen/s)\nVooraf vertaald: {} stukken code in {:.2} s\nTijdens het spelen vertaald: {}\nBeelden gemaakt: {} ({:.1}/s)\nBeelden getoond: {shown} ({:.1}/s), niet op tijd: {missed}\nUitkomst: {}\n",
         env!("CARGO_PKG_VERSION"),
         machine.instructions,
         machine.instructions as f64 / secs / 1e6,
+        prepared.0,
+        prepared.1.as_secs_f64(),
+        machine.compiled() - prepared.0,
         machine.frames(),
         machine.frames() as f64 / secs,
+        shown as f64 / secs,
         result.as_ref().map_or_else(String::as_str, |_| "goed afgesloten"),
     );
     machine.gaps().for_each(|gap| text.push_str(&format!("Ontbreekt nog: {gap}\n")));

@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 
 /// Ruimte voor vertaalde code; als die vol is beginnen we opnieuw.
-const SPACE: usize = 64 << 20;
+const SPACE: usize = 256 << 20;
+/// Zoveel ervan mag het voorbereiden gebruiken.
+const PREPARED: usize = SPACE / 2;
 /// Meer dan dit kost één blok nooit.
 const BLOCK_SPACE: usize = 1 << 20;
 const MAX_BLOCK: usize = 128;
@@ -46,6 +48,8 @@ pub struct Jit {
     jumps: Box<[Target]>,
     links: Vec<Link>,
     version: u64,
+    /// Hoeveel blokken er zijn vertaald, ook die alweer weg zijn.
+    pub compiled: u64,
 }
 
 extern "sysv64" fn interpret(cpu: &mut Cpu) -> u32 {
@@ -85,7 +89,7 @@ impl Jit {
         exec.push(&a.code);
         let fixed = exec.used();
         let jumps = vec![Target { pc: u64::MAX, code: 0 }; JUMPS].into();
-        Some(Self { exec, enter, leave, fixed, blocks: HashMap::new(), jumps, links: Vec::new(), version: 0 })
+        Some(Self { exec, enter, leave, fixed, blocks: HashMap::new(), jumps, links: Vec::new(), version: 0, compiled: 0 })
     }
 
     fn flush(&mut self, mem: &mut Memory) {
@@ -114,7 +118,61 @@ impl Jit {
             mem.mark_code(*pc);
         }
         self.blocks.insert(pc, base);
+        self.compiled += 1;
         Ok(base)
+    }
+
+    /// Vertaalt vooraf wat het programma waarschijnlijk gaat uitvoeren, zodat dat tijdens het
+    /// spelen niet hoeft: eerst alles wat vanaf `entry` te volgen is, dan de rest van `text`
+    /// (begin en eind). Nieuwe functies herkennen we aan het eind van de vorige. `progress`
+    /// krijgt het deel dat klaar is en geeft `false` om te stoppen.
+    pub fn prepare(&mut self, mem: &mut Memory, entry: u64, text: (u64, u64), mut progress: impl FnMut(f32) -> bool) {
+        let mut todo = vec![entry];
+        let (mut at, mut after_end, mut turn) = (text.0, true, 0u32);
+        loop {
+            let pc = match todo.pop() {
+                Some(pc) => pc,
+                None if at >= text.1 => break,
+                None => {
+                    let (pc, i) = (at, mem.read_u32(at).unwrap_or(0));
+                    at += 4;
+                    // Tussen functies staat opvulling: nullen of NOP's.
+                    let filler = i == 0 || i == 0xD503_201F;
+                    let start = after_end && !filler;
+                    after_end = (after_end && filler) || i >> 26 == 0b000101 || (i >> 25 == 0b1101011 && bits(i, 22, 21) != 1);
+                    if !start {
+                        continue;
+                    }
+                    pc
+                }
+            };
+            turn += 1;
+            if turn.is_multiple_of(64) && !progress((at - text.0) as f32 / (text.1 - text.0).max(1) as f32) {
+                break;
+            }
+            if self.exec.used() > PREPARED {
+                break;
+            }
+            if pc < text.0 || pc >= text.1 || self.blocks.contains_key(&pc) {
+                continue;
+            }
+            let first = self.links.len();
+            if self.compile(mem, pc).is_err() {
+                continue;
+            }
+            todo.extend(self.links[first..].iter().map(|l| l.to));
+            // Na een aanroep gaat het programma hier verder.
+            if let Ok((trace, next)) = read_trace(mem, pc) {
+                let calls = |i: u32| i >> 26 == 0b100101 || i & 0xFFFF_FC1F == 0xD63F_0000 || i >> 24 == 0xD4;
+                todo.extend(trace.last().filter(|(_, i)| calls(*i)).map(|_| next));
+            }
+        }
+        for Link { at, to } in &self.links {
+            if let Some(code) = self.blocks.get(to) {
+                self.exec.patch(*at, *code);
+            }
+        }
+        self.version = mem.code_version();
     }
 
     fn find(&mut self, mem: &mut Memory, pc: u64) -> Result<u64, Stop> {

@@ -27,6 +27,8 @@ pub struct Config {
     /// Map met daarin `games/`, `bios/` en `engines/`.
     pub root: PathBuf,
     pub fullscreen: bool,
+    /// Hooguit zoveel beelden per seconde, in een vast ritme: 30 of 60.
+    pub fps: u32,
     pub look: LookChoice,
     /// Hoeveel GB aan gekopieerde games we bewaren.
     pub cache_gb: u64,
@@ -86,6 +88,7 @@ impl Default for Config {
         Self {
             root: home.join("Emulator"),
             fullscreen: true,
+            fps: 30,
             look: LookChoice::System,
             cache_gb: 50,
             carousel: true,

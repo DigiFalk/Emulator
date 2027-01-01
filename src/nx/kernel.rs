@@ -166,6 +166,10 @@ impl Os {
 pub trait Host {
     fn text(&mut self, _bytes: &[u8]) {}
     fn frame(&mut self, _frame: Frame) {}
+    /// Hoeveel miljoensten langer een schermverversing moet duren om met het echte scherm gelijk te lopen.
+    fn drift(&mut self) -> i32 {
+        0
+    }
     fn pad(&mut self) -> Pad {
         Pad::default()
     }
@@ -211,6 +215,11 @@ pub struct Machine {
     next_id: u64,
     heap: u64,
     next_refresh: Instant,
+    refreshes: u64,
+    /// Eén op de zoveel schermverversingen laten we zien.
+    show_every: u64,
+    /// Adressen waartussen de programmacode staat.
+    text: (u64, u64),
     next_input: Instant,
     samples: u64,
 }
@@ -273,6 +282,9 @@ impl Machine {
             next_id: 1,
             heap: 0,
             next_refresh: now + REFRESH,
+            refreshes: 0,
+            show_every: 1,
+            text: (0, 0),
             next_input: now,
             samples: 0,
         };
@@ -286,6 +298,9 @@ impl Machine {
 
     pub(super) fn load_segment(&mut self, offset: u64, data: &[u8], size: u64, perm: u64) -> bool {
         let kind = if perm & W != 0 { Kind::CodeMutable } else { Kind::CodeStatic };
+        if perm & X != 0 {
+            self.text = (CODE + offset, CODE + offset + data.len() as u64);
+        }
         size == 0 || self.mem.map(CODE + offset, size, kind, perm) && self.mem.load_image(CODE + offset, data).is_ok()
     }
 
@@ -318,6 +333,29 @@ impl Machine {
 
     pub fn frames(&self) -> u64 {
         self.os.display.frames
+    }
+
+    /// Beelden die op tijd kwamen, en momenten waarop er geen nieuw beeld was.
+    pub fn shown(&self) -> (u64, u64) {
+        (self.os.display.shown, self.os.display.missed)
+    }
+
+    /// Hoeveel stukken code er tot nu toe zijn vertaald.
+    pub fn compiled(&self) -> u64 {
+        self.jit.as_ref().map_or(0, |jit| jit.compiled)
+    }
+
+    /// Laat hooguit 30 of 60 beelden per seconde zien, in een vast ritme. Het programma zelf merkt
+    /// er niets van: voor hem ververst het scherm altijd 60 keer, dus het speelt op de goede snelheid.
+    pub fn limit_fps(&mut self, fps: u32) {
+        self.show_every = if fps >= 60 { 1 } else { 2 };
+    }
+
+    /// Vertaalt de code vooraf; te doen voor `run`. Zie `Jit::prepare`.
+    pub fn prepare(&mut self, progress: impl FnMut(f32) -> bool) {
+        if let Some(jit) = &mut self.jit {
+            jit.prepare(&mut self.mem, CODE, self.text, progress);
+        }
     }
 
     /// Zet de vertaler uit: veel trager, maar handig om te vergelijken.
@@ -422,11 +460,14 @@ impl Machine {
             self.samples += 1;
         }
         if now >= self.next_refresh {
-            self.next_refresh += REFRESH;
-            if self.next_refresh < now {
-                self.next_refresh = now + REFRESH; // achterstand niet inhalen
-            }
-            match self.os.display.refresh(&mut self.mem) {
+            // Achterstand niet inhalen, wel in hetzelfde ritme blijven.
+            let refresh = Duration::from_nanos((REFRESH.as_nanos() as i64 * (1_000_000 + host.drift() as i64) / 1_000_000) as u64);
+            let passed = (now - self.next_refresh).as_nanos() / refresh.as_nanos() + 1;
+            self.next_refresh += refresh * passed as u32;
+            let before = self.refreshes / self.show_every;
+            self.refreshes += passed as u64;
+            let due = self.refreshes / self.show_every - before;
+            match self.os.display.refresh(&mut self.mem, due) {
                 Some(Ok(frame)) => host.frame(frame),
                 Some(Err(e)) => return Err(Error::Display(e)),
                 None => {}
