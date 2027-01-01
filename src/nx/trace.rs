@@ -95,6 +95,7 @@ impl Machine {
                 let _ = writeln!(out, "  {line}");
             });
         }
+        self.os.gpu.report(&mut self.mem, self.os.display.black, &mut out);
         let _ = writeln!(out, "Threads:");
         for slot in 0..self.threads.len() {
             let Some(thread) = &self.threads[slot] else { continue };

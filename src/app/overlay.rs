@@ -1,6 +1,6 @@
 //! Overzicht tijdens het spelen: welke knop van jouw controller hoort bij welke knop van de console.
 
-use super::buttons::{button, Mark};
+use super::buttons::{self, button, Mark};
 use super::look::{title_font, DARK};
 use super::{dialog, settings, App};
 use crate::gamepad::BUTTONS;
@@ -46,6 +46,10 @@ impl App {
     pub(super) fn overlay_hint(&mut self, ui: &mut egui::Ui) {
         let Some(own) = &mut self.session else { return };
         own.hint = Rect::NOTHING;
+        if own.dark() && !own.help {
+            self.dark_notice(ui);
+        }
+        let Some(own) = &mut self.session else { return };
         let moved = ui.input(|i| i.pointer.time_since_last_movement()) < HINT.as_secs_f32() / 2.0;
         if own.help || !(moved || own.running.is_some_and(|t| t.elapsed() < HINT)) {
             return;
@@ -71,6 +75,27 @@ impl App {
         }
     }
 
+    /// Blijft het beeld zwart, dan is het verslag meteen te kopiëren.
+    fn dark_notice(&mut self, ui: &mut egui::Ui) {
+        let marks = self.hint(buttons::WEST);
+        let copied = self.session.as_ref().is_some_and(|own| own.copied);
+        let area = Rect::from_min_size(ui.max_rect().left_top() + vec2(24.0, 64.0), vec2(620.0, 150.0));
+        let mut copy = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            *ui.visuals_mut() = DARK.visuals();
+            ui.label(RichText::new("Het spel draait, maar het beeld blijft zwart").size(20.0).color(DARK.text));
+            ui.label(RichText::new("Dat kan laden zijn. Duurt het lang, dan staat in het verslag wat er nog ontbreekt.").color(DARK.muted));
+            ui.add_space(8.0);
+            copy = button(ui, "Verslag kopiëren", &marks, &DARK).clicked();
+            if copied {
+                ui.label(RichText::new("Gekopieerd. Je kunt het nu plakken.").color(DARK.muted));
+            }
+        });
+        if copy {
+            self.copy_report(ui.ctx());
+        }
+    }
+
     pub(super) fn overlay(&mut self, ctx: &egui::Context) {
         let Some(own) = self.session.as_ref().filter(|own| own.help && own.session.is_some()) else { return };
         let (system, look) = (own.system, self.look);
@@ -83,7 +108,9 @@ impl App {
             .collect();
         let pad = self.controllers.active.lock().unwrap().as_ref().map(|i| i.name.clone());
         let close = self.help_marks();
-        let mut done = false;
+        let (mut done, mut copy) = (false, false);
+        let (report, copied) = (!own.report.lock().unwrap().is_empty(), own.copied);
+        let west = self.hint(buttons::WEST);
         dialog(ctx, "knoppen", look, |ui| {
             let wide = (ctx.content_rect().width() - 80.0).min(820.0);
             ui.set_width(wide);
@@ -118,8 +145,16 @@ impl App {
             }
             ui.label(RichText::new("Andere knoppen kiezen: Instellingen > Controllerknoppen of Toetsenbord.").color(look.muted));
             ui.add_space(8.0);
-            done = button(ui, "Verder spelen", &close, look).clicked();
+            ui.horizontal(|ui| {
+                done = button(ui, "Verder spelen", &close, look).clicked();
+                if report {
+                    copy = button(ui, if copied { "Verslag gekopieerd" } else { "Verslag kopiëren" }, &west, look).clicked();
+                }
+            });
         });
+        if copy {
+            self.copy_report(ctx);
+        }
         if let Some(own) = self.session.as_mut().filter(|_| done) {
             own.show_help(false);
         }

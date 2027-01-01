@@ -83,6 +83,7 @@ pub struct Vulkan {
     queue: vk::Queue,
     memories: vk::PhysicalDeviceMemoryProperties,
     pub can: Abilities,
+    pub name: String,
     blocks: std::collections::HashMap<(u32, bool), Vec<Option<Block>>>,
     /// Bytes die nu voor beelden en buffers in gebruik zijn.
     pub in_use: u64,
@@ -160,6 +161,7 @@ impl Vulkan {
                 }
             };
             let memories = instance.get_physical_device_memory_properties(physical);
+            let name = instance.get_physical_device_properties(physical).device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let timeline = device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None).map_err(fail)?;
             let pipelines = device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).map_err(fail)?;
@@ -179,6 +181,7 @@ impl Vulkan {
                 queue,
                 memories,
                 can,
+                name,
                 blocks: Default::default(),
                 in_use: 0,
                 timeline,

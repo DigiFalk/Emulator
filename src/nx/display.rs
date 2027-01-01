@@ -69,6 +69,8 @@ pub struct Display {
     fresh: Option<usize>,
     /// Net aangeboden beeld waar de videochip nog niets van weet.
     offer: Option<u64>,
+    /// Het laatst getoonde beeld was helemaal zwart.
+    pub black: bool,
     pub shown: u64,
     pub missed: u64,
 }
@@ -101,6 +103,7 @@ impl Default for Display {
             frames: 0,
             fresh: None,
             offer: None,
+            black: false,
             shown: 0,
             missed: 0,
         }
@@ -260,7 +263,9 @@ impl Display {
         }
         let slot = slot?;
         self.shown += 1;
-        Some(self.pixels(&slot, mem, gpu))
+        let frame = self.pixels(&slot, mem, gpu);
+        self.black = frame.as_ref().is_ok_and(|f| f.pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
+        Some(frame)
     }
 
     fn show(&mut self, next: usize) {

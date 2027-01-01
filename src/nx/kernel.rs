@@ -204,8 +204,8 @@ impl Os {
 
 /// Verbinding met de buitenwereld: tekst, beeld en knoppen.
 pub trait Host {
-    /// Er komen al een tijdje geen nieuwe beelden; zie `Machine::report`.
-    fn stuck(&mut self, _report: String) {}
+    /// Om de paar seconden; `stuck` als er geen nieuwe beelden meer komen. Zie `Machine::report`.
+    fn report(&mut self, _text: String, _stuck: bool) {}
     fn text(&mut self, _bytes: &[u8]) {}
     fn frame(&mut self, _frame: Frame) {}
     /// Het volgende stukje geluid, `audio::RATE` monsters per seconde.
@@ -563,9 +563,7 @@ impl Machine {
     fn timers(&mut self, host: &mut impl Host) -> Result<(), Error> {
         let now = Instant::now();
         if now >= self.next_check.0 {
-            if self.frames() == self.next_check.1 {
-                host.stuck(self.report());
-            }
+            host.report(self.report(), self.frames() == self.next_check.1);
             self.next_check = (now + CHECK, self.frames());
         }
         if now >= self.next_input {

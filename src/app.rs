@@ -34,6 +34,9 @@ use settings::Settings;
 use std::time::{Duration, Instant};
 
 
+/// Zo lang mag een beeld zwart zijn voordat we het verslag aanbieden; laden kan ook even duren.
+const DARK_TIME: Duration = Duration::from_secs(8);
+
 struct Running {
     child: Child,
     name: String,
@@ -49,6 +52,8 @@ struct Own {
     /// Zie `launch::Session::report`.
     report: Arc<Mutex<String>>,
     copied: bool,
+    /// Sinds wanneer het beeld helemaal zwart is.
+    black: Option<Instant>,
     picture: Option<egui::TextureHandle>,
     pacer: Pacer,
     /// Om de cover op het laadscherm te tonen.
@@ -82,6 +87,11 @@ fn copy_progress(ui: &mut egui::Ui, copy: &storage::Copy) {
 }
 
 impl Own {
+    /// Is er al zo lang niets te zien dat er waarschijnlijk iets mis is?
+    fn dark(&self) -> bool {
+        self.session.is_some() && self.black.is_some_and(|t| t.elapsed() > DARK_TIME) && !self.report.lock().unwrap().is_empty()
+    }
+
     fn show_help(&mut self, on: bool) {
         self.help = on;
         self.hold();
@@ -423,6 +433,7 @@ impl App {
                 name: game.name.clone(),
                 report: session.report.clone(),
                 copied: false,
+                black: None,
                 session: Some(session),
                 text: String::new(),
                 status: "Bezig…".into(),
@@ -515,7 +526,7 @@ impl App {
             // Tijdens het spelen zijn alle knoppen voor het spel; afsluiten gaat in `play`.
             match action {
                 Action::Back if own.session.is_none() => self.close_session(),
-                Action::SwitchEngine if own.picture.is_none() || own.session.is_none() => self.copy_report(ctx),
+                Action::SwitchEngine if own.picture.is_none() || own.session.is_none() || own.help || own.dark() => self.copy_report(ctx),
                 _ => {}
             }
             return;
@@ -612,6 +623,8 @@ impl App {
             newest
         };
         if let Some(frame) = frame {
+            let black = frame.pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]);
+            own.black = if black { own.black.or_else(|| Some(Instant::now())) } else { None };
             let image = egui::ColorImage::from_rgba_premultiplied([frame.width, frame.height], &frame.pixels);
             match &mut own.picture {
                 Some(picture) => picture.set(image, egui::TextureOptions::LINEAR),

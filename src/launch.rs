@@ -409,8 +409,8 @@ impl<F: Fn()> nx::Host for Loud<'_, F> {
     fn frame(&mut self, frame: Frame) {
         self.link.frame(frame);
     }
-    fn stuck(&mut self, report: String) {
-        self.save_report(&report, "bezig, maar er komen geen nieuwe beelden");
+    fn report(&mut self, text: String, stuck: bool) {
+        self.save_report(&text, if stuck { "bezig, maar er komen geen nieuwe beelden" } else { "bezig" });
         (self.link.wake)();
     }
     fn sound(&mut self, samples: &nx::audio::Chunk) {

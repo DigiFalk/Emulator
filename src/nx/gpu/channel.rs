@@ -126,7 +126,9 @@ impl Default for Engine3d {
         regs[0x647] = 0x901;
         regs[0x648] = 0x405;
         regs[0xDF] = 1;
-        Self { regs, shadow: Regs::default(), consts: Default::default(), code: vec![0; 0x800], starts: [0; 128], call: None, draw: None }
+        // De schaduwkopie begint met dezelfde stand: programma's zetten registers daaruit terug.
+        let shadow = Regs(regs.0.clone());
+        Self { regs, shadow, consts: Default::default(), code: vec![0; 0x800], starts: [0; 128], call: None, draw: None }
     }
 }
 
@@ -181,6 +183,7 @@ impl Channel {
             }
             words.clear();
             words.extend(raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
+            chip.renderer.work.words += words.len() as u64;
             self.list(chip, &words);
         }
         self.threed.finish_macro(chip);
@@ -263,6 +266,7 @@ impl Channel {
                 _ => {
                     self.compute[method as usize] = last;
                     if matches!(method, 0xAD..=0xAF) {
+                        chip.renderer.work.lost("rekenprogramma (compute)");
                         chip.missing("videochip: rekenprogramma (compute)");
                     }
                     if method == 0x6C3 {
@@ -487,13 +491,14 @@ impl Engine3d {
             0x8E4..=0x8F3 => return self.load_consts(chip, &[value]),
             0x46 | 0x48 => return self.write(chip, method, &[value]),
             // Het begin van de volgende in een reeks exemplaren laat de opdracht doorgroeien.
-            0x35D | 0x35E | 0x585 | 0x586 | 0x5F7 | 0x5F8 => {}
+            0x35D | 0x35E | 0x485 | 0x486 | 0x585 | 0x586 | 0x5F7..=0x5FE => {}
             _ if self.regs[at] != value || matches!(method, 0x674 | 0x6C3) => self.flush(chip),
             _ => {}
         }
         self.regs[at] = value;
         match method {
             0x35E | 0x5F8 if value != 0 => self.count(chip, method == 0x5F8, value),
+            0x485 | 0x486 | 0x5F9..=0x5FE => self.short_draw(chip, method, value),
             0x674 => chip.renderer.clear(chip.mem, chip.space, chip.gaps, self, value),
             0x6C3 => report(chip, &self.regs),
             0x8C4 => {
@@ -509,6 +514,31 @@ impl Engine3d {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Tekenopdracht in één woord: begin, aantal en vorm. Er is een soort voor het eerste exemplaar
+    /// en een voor elk volgende.
+    fn short_draw(&mut self, chip: &mut Chip, method: u32, value: u32) {
+        let (indexed, again) = match method {
+            0x485 | 0x486 => (false, method == 0x486),
+            _ => (true, method >= 0x5FC),
+        };
+        if indexed {
+            let format = 2 - (method - 0x5F9) % 3; // 32, 16 of 8 bits
+            if self.regs[0x5F6] != format {
+                self.flush(chip);
+                self.regs[0x5F6] = format;
+            }
+        }
+        let next = Draw { topology: value >> 28, indexed, first: value & 0xFFFF, count: value >> 16 & 0xFFF, instances: 1 };
+        if let Some(draw) = self.draw.as_mut().filter(|d| again && Draw { instances: 1, ..**d } == next) {
+            draw.instances += 1;
+            return;
+        }
+        self.flush(chip);
+        if next.count > 0 {
+            self.draw = Some(next);
         }
     }
 
@@ -536,6 +566,7 @@ impl Engine3d {
 
     fn finish_macro(&mut self, chip: &mut Chip) {
         if let Some((n, args)) = self.call.take() {
+            chip.renderer.work.macros += 1;
             if self.run_macro(chip, self.starts[n] as usize, &args).is_none() {
                 chip.missing(format!("videochip: macro {n} klopt niet"));
             }
@@ -631,5 +662,30 @@ impl Engine3d {
             later = jump;
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_draws_and_shadow_registers() {
+        let (mut mem, space, mut renderer, mut gaps) = (Memory::default(), Space::default(), Renderer::default(), BTreeSet::new());
+        let mut chip = Chip { mem: &mut mem, space: &space, renderer: &mut renderer, gaps: &mut gaps, time: 0 };
+        let mut engine = Engine3d::default();
+        // Terugzetten uit de schaduwkopie geeft de beginstand, geen nul.
+        engine.write(&mut chip, 0x49, &[3]);
+        engine.write(&mut chip, 0xDF, &[0]);
+        assert_eq!(engine.regs[0xDF], 1);
+        engine.write(&mut chip, 0x49, &[0]);
+        let word = 4 << 28 | 6 << 16 | 2;
+        engine.write(&mut chip, 0x5FA, &[word]);
+        engine.write(&mut chip, 0x5FD, &[word, word]);
+        assert_eq!(engine.draw, Some(Draw { topology: 4, indexed: true, first: 2, count: 6, instances: 3 }));
+        assert_eq!(engine.regs[0x5F6], 1);
+        engine.draw = None;
+        engine.write(&mut chip, 0x485, &[word]);
+        assert_eq!(engine.draw, Some(Draw { topology: 4, indexed: false, first: 2, count: 6, instances: 1 }));
     }
 }

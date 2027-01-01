@@ -7,6 +7,7 @@ use super::shader::{self, Options, Stage, CONST_SLOTS, HANDLES, STAGE_BINDINGS};
 use super::texture::Layout;
 use super::textures::{self, compare};
 use super::vulkan::{Buffer, Garbage, Result, Vulkan};
+use super::work::{Kind as Did, Work};
 use super::Space;
 use crate::nx::mem::Memory;
 use ash::vk;
@@ -23,7 +24,8 @@ fn missing(gaps: &mut Gaps, what: impl AsRef<str>) {
 
 /// Wat een tekenopdracht tegenhoudt: iets dat nog niet kan, of een fout van de videokaart.
 enum Stop {
-    Skip,
+    /// Er valt niets te tekenen; met de reden, voor het verslag.
+    Skip(&'static str),
     Gap(String),
     Card(vk::Result),
 }
@@ -57,27 +59,39 @@ enum State {
 type Range = (u32, u32, u32);
 
 #[derive(Default)]
-pub struct Renderer(State);
+pub struct Renderer {
+    state: State,
+    pub work: Work,
+}
 
 impl Renderer {
-    fn with(&mut self, gaps: &mut Gaps, f: impl FnOnce(&mut Painter, &mut Gaps) -> Go<()>) {
-        if let State::Untried = self.0 {
-            self.0 = match Vulkan::new() {
-                Ok(vk) => State::Ready(Box::new(Painter::new(vk))),
+    fn with(&mut self, gaps: &mut Gaps, f: impl FnOnce(&mut Painter, &mut Gaps, &mut Work) -> Go<()>) {
+        if let State::Untried = self.state {
+            self.state = match Vulkan::new() {
+                Ok(vk) => {
+                    self.work.card = vk.name.clone();
+                    State::Ready(Box::new(Painter::new(vk)))
+                }
                 Err(why) => {
                     missing(gaps, format!("3D-beeld kan niet, want {why}"));
+                    self.work.card = format!("geen ({why})");
                     State::Broken
                 }
             };
         }
-        let State::Ready(painter) = &mut self.0 else { return };
-        match f(painter, gaps) {
-            Ok(()) | Err(Stop::Skip) => {}
-            Err(Stop::Gap(what)) => missing(gaps, what),
+        let State::Ready(painter) = &mut self.state else { return self.work.lost("geen videokaart") };
+        match f(painter, gaps, &mut self.work) {
+            Ok(()) => {}
+            Err(Stop::Skip(why)) => self.work.lost(why),
+            Err(Stop::Gap(what)) => {
+                self.work.lost(&what);
+                missing(gaps, what);
+            }
             Err(Stop::Card(e)) => {
+                self.work.lost(&format!("fout van de videokaart: {e}"));
                 missing(gaps, format!("de videokaart gaf een fout: {e}"));
                 if matches!(e, vk::Result::ERROR_DEVICE_LOST | vk::Result::TIMEOUT) {
-                    self.0 = State::Broken;
+                    self.state = State::Broken;
                 }
             }
         }
@@ -87,28 +101,33 @@ impl Renderer {
 
     /// Zorgt dat het geheugen klopt voordat iets anders dan de videokaart het leest.
     pub fn settle(&mut self, mem: &mut Memory, cpu: u64, len: u64) {
-        if let State::Ready(p) = &mut self.0 {
+        if let State::Ready(p) = &mut self.state {
             let _ = p.images.settle(&mut p.vk, mem, cpu, len);
         }
     }
 
     pub fn clear(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, engine: &Engine3d, value: u32) {
-        self.with(gaps, |p, gaps| p.clear(mem, space, gaps, engine, value));
+        self.with(gaps, |p, gaps, work| p.clear(mem, space, gaps, work, engine, value));
     }
     pub fn draw(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, engine: &Engine3d, draw: Draw) {
-        self.with(gaps, |p, gaps| p.draw(mem, space, gaps, engine, draw));
+        self.with(gaps, |p, gaps, work| p.draw(mem, space, gaps, work, engine, draw));
     }
     pub fn blit(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, regs: &Regs) {
-        self.with(gaps, |p, _| p.blit(mem, space, regs));
+        self.with(gaps, |p, _, work| p.blit(mem, space, work, regs));
     }
 
     pub fn present(&mut self, mem: &mut Memory, cpu: u64) {
-        if let State::Ready(p) = &mut self.0 {
-            let _ = p.present(mem, cpu);
+        let mut drawn = false;
+        if let State::Ready(p) = &mut self.state {
+            drawn = p.images.drawn_at(cpu).is_some();
+            if let Err(e) = p.present(mem, cpu) {
+                self.work.lost(&format!("beeld tonen: {e}"));
+            }
         }
+        self.work.presented(cpu, drawn);
     }
     pub fn picture(&mut self, cpu: u64) -> Option<(usize, usize, Vec<u8>)> {
-        match &mut self.0 {
+        match &mut self.state {
             State::Ready(p) => p.picture(cpu),
             _ => None,
         }
@@ -316,7 +335,7 @@ impl Painter {
         let colors = found.into_iter().map(|f| f.map(|f| open(self, f)).transpose()).collect::<Go<Vec<_>>>()?;
         let depth = depth.map(|d| open(self, d)).transpose()?;
         if colors.iter().all(Option::is_none) && depth.is_none() {
-            return Err(Stop::Skip);
+            return Err(Stop::Skip("geen tekendoel"));
         }
         Ok(Targets { colors, depth, extent })
     }
@@ -368,13 +387,14 @@ impl Painter {
         rect(x0, y0, x1.max(x0), y1.max(y0))
     }
 
-    fn clear(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, engine: &Engine3d, value: u32) -> Go<()> {
+    fn clear(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, work: &mut Work, engine: &Engine3d, value: u32) -> Go<()> {
         let regs = &engine.regs;
         let targets = self.targets(mem, space, regs, value >> 10 & 0x7FF)?;
         let area = Self::scissor(regs, targets.extent, regs[0x43E] >> 8 & 1 != 0 && regs[0x380] & 1 != 0);
         if area.extent.width == 0 || area.extent.height == 0 {
-            return Ok(());
+            return Err(Stop::Skip("gebied van nul beeldpunten"));
         }
+        work.did(Did::Clear, self.describe(&targets));
         let mut list = Vec::new();
         let mask = value >> 2 & 15;
         let index = value >> 6 & 15;
@@ -518,7 +538,8 @@ impl Painter {
     }
 
     /// Zoekt het beeld en de sampler bij een verwijzing uit de shader.
-    fn texture(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, engine: &Engine3d, stage: usize, want: &shader::Texture) -> Go<(vk::ImageView, vk::Sampler, Number)> {
+    #[allow(clippy::too_many_arguments)]
+    fn texture(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, work: &mut Work, engine: &Engine3d, stage: usize, want: &shader::Texture) -> Go<(vk::ImageView, vk::Sampler, Number)> {
         let regs = &engine.regs;
         let mut word = |slot: u32, offset: u32| -> Go<u32> {
             let slot = if slot == HANDLES { regs[0x982] & 7 } else { slot };
@@ -560,8 +581,12 @@ impl Painter {
             Ok((view, number)) => Ok((view, sampler, number)),
             Err(Stop::Card(e)) => Err(Stop::Card(e)),
             Err(stop) => {
-                if let Stop::Gap(what) = stop {
-                    missing(gaps, what);
+                match stop {
+                    Stop::Gap(what) => {
+                        work.lost(&format!("textuur leeg gelaten: {what}"));
+                        missing(gaps, what);
+                    }
+                    _ => work.lost("lege textuur"),
                 }
                 Ok((self.nothing(kind, Number::Float)?, sampler, Number::Float))
             }
@@ -570,7 +595,7 @@ impl Painter {
 
     fn texture_view(&mut self, mem: &mut Memory, space: &Space, words: &[u32; 8], want: &shader::Texture) -> Go<(vk::ImageView, Number)> {
         if words.iter().all(|w| *w == 0) {
-            return Err(Stop::Skip);
+            return Err(Stop::Skip("lege textuur"));
         }
         let t = textures::texture(words)?;
         let (kind, layers) = textures::view_kind(&t, want.dim, want.array).ok_or("textuur van een andere soort dan de shader leest")?;
@@ -651,17 +676,17 @@ impl Painter {
 
     // ---- Tekenen ----
 
-    fn draw(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, engine: &Engine3d, draw: Draw) -> Go<()> {
+    fn draw(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, work: &mut Work, engine: &Engine3d, draw: Draw) -> Go<()> {
         let regs = &engine.regs;
         if regs[0xDF] == 0 || draw.count == 0 {
-            return Ok(());
+            return Err(Stop::Skip(if draw.count == 0 { "geen hoekpunten" } else { "tekenen staat uit" }));
         }
         let on = |n: usize| regs[0x800 + n * 0x10] & 1 != 0;
         if on(0) || on(2) || on(3) || on(4) {
             return Err(if on(4) { "geometrieshader" } else if on(0) { "dubbele hoekpuntshader" } else { "tessellatie" }.into());
         }
         if !on(1) {
-            return Err(Stop::Skip);
+            return Err(Stop::Skip("geen hoekpuntshader"));
         }
         let code = |n: usize| regs.addr(0x582) + u64::from(regs[0x801 + n * 0x10]);
         let vertex = self.program(mem, space, code(1), Stage::Vertex)?;
@@ -673,12 +698,12 @@ impl Painter {
         let targets = self.targets(mem, space, regs, 0)?;
         let scissor = Self::scissor(regs, targets.extent, regs[0x380] & 1 != 0);
         if scissor.extent.width == 0 || scissor.extent.height == 0 {
-            return Ok(());
+            return Err(Stop::Skip("gebied van nul beeldpunten"));
         }
         let mut pictures: [Vec<(vk::ImageView, vk::Sampler, Number)>; 2] = Default::default();
         for (stage, (info, out)) in [Some(vertex_info), fragment_info].into_iter().zip(&mut pictures).enumerate() {
             for texture in info.iter().flat_map(|i| &i.textures) {
-                out.push(self.texture(mem, space, gaps, engine, [0, 4][stage], texture)?);
+                out.push(self.texture(mem, space, gaps, work, engine, [0, 4][stage], texture)?);
             }
         }
 
@@ -760,7 +785,7 @@ impl Painter {
             let (buffer, at, range) = self.stored(mem, cpu, len, how ^ restart.unwrap_or(0) << 9, &|raw| indexes(&raw, size as usize, rework, restart))?;
             index = Some((buffer, at, if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 }));
             if range.1 < range.0 {
-                return Ok(());
+                return Err(Stop::Skip("lege lijst hoekpunten"));
             }
             (low, high) = ((i64::from(range.0) + i64::from(base_vertex)).max(0) as u64, (i64::from(range.1) + i64::from(base_vertex)).max(0) as u64);
             (count, first) = (range.2, 0);
@@ -837,7 +862,7 @@ impl Painter {
         let cmd = self.begin(&targets)?;
         let color = targets.colors.iter().enumerate().filter_map(|(i, c)| c.map(|c| (i, c.0)));
         for (i, id) in color {
-            if regs[0x680 + (regs[0x487] >> (4 + i * 3) & 7) as usize] != 0 {
+            if blend(regs, (regs[0x487] >> (4 + i * 3) & 7) as usize).mask != 0 {
                 self.images.wrote(id);
             }
         }
@@ -869,6 +894,7 @@ impl Painter {
                 d.cmd_draw(cmd, count, draw.instances, (i64::from(first) + move_by) as u32, base_instance);
             }
         }
+        work.did(Did::Draw, self.describe(&targets));
         self.draws += 1;
         if self.draws >= 500 || self.vk.ring_used() > 64 << 20 {
             // Geef de videokaart vast werk in plaats van alles op te sparen.
@@ -1015,7 +1041,7 @@ impl Painter {
     // ---- Kopiëren en tonen ----
 
     /// Opdracht van de 2D-chip: een rechthoek kopiëren, zo nodig vergroot of verkleind.
-    fn blit(&mut self, mem: &mut Memory, space: &Space, regs: &Regs) -> Go<()> {
+    fn blit(&mut self, mem: &mut Memory, space: &Space, work: &mut Work, regs: &Regs) -> Go<()> {
         if !matches!(regs[0xAB], 3 | 5) {
             return Err(format!("2D-bewerking {}", regs[0xAB]).into());
         }
@@ -1070,7 +1096,16 @@ impl Painter {
         // SAFETY: beide hoeken liggen binnen de beelden.
         unsafe { self.vk.device.cmd_blit_image(cmd, self.images.get(ids[0]).vk, general, self.images.get(ids[1]).vk, general, &[region], filter) };
         self.vk.barrier(cmd);
+        let key = self.images.get(ids[1]).key;
+        work.did(Did::Blit, (key.cpu, key.layout.width, key.layout.height, key.vk));
         Ok(())
+    }
+
+    /// Het eerste doel, voor het verslag.
+    fn describe(&self, targets: &Targets) -> (u64, u32, u32, vk::Format) {
+        let id = targets.colors.iter().flatten().next().or(targets.depth.as_ref()).map_or(0, |t| t.0);
+        let key = self.images.get(id).key;
+        (key.cpu, key.layout.width, key.layout.height, key.vk)
     }
 
     fn present(&mut self, mem: &mut Memory, cpu: u64) -> Result<()> {
@@ -1256,7 +1291,8 @@ fn indexes(raw: &[u8], size: usize, how: Rework, restart: Option<u32>) -> (Vec<u
 }
 
 fn blend(regs: &Regs, target: usize) -> Blend {
-    let mask = regs[0x680 + target];
+    // Eén masker voor alle doelen, of voor elk een eigen.
+    let mask = regs[0x680 + if regs[0x3E4] & 1 != 0 { 0 } else { target }];
     let on = regs[0x4D8 + target] & 1 != 0;
     if !on {
         return Blend { mask, ..Blend::default() };

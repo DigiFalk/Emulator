@@ -132,6 +132,8 @@ fn graphics_chip_draws_a_cube() {
         return;
     }
     assert_eq!(gaps, Vec::<&str>::new());
+    let report = machine.report();
+    assert!(report.contains("getekend door de videokaart") && report.contains("1280x720") && !report.contains("Getekend: 0"), "{report}");
     let frame = watcher.last.unwrap();
     assert_eq!((frame.width, frame.height), (1280, 720));
     let at = |x: usize, y: usize| <[u8; 3]>::try_from(&frame.pixels[(y * 1280 + x) * 4..][..3]).unwrap();

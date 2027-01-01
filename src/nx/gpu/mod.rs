@@ -10,6 +10,7 @@ mod spirv;
 mod texture;
 mod textures;
 mod vulkan;
+mod work;
 
 use super::display::Map;
 use super::kernel::Event;
@@ -351,6 +352,22 @@ impl Gpu {
             _ => return None,
         }
         Some(OK)
+    }
+
+    /// Met `look` kijken we ook wat er in de tekendoelen staat. Dat kost even tijd.
+    pub fn report(&mut self, mem: &mut Memory, look: bool, out: &mut String) {
+        const SAMPLE: u64 = 1 << 20;
+        let places = if look { self.renderer.work.places() } else { Vec::new() };
+        let filled: Vec<_> = places
+            .into_iter()
+            .map(|(cpu, pixels)| {
+                let len = (pixels * 4).clamp(1, SAMPLE);
+                self.renderer.settle(mem, cpu, len);
+                let raw = mem.bytes(cpu, len).ok()?;
+                Some((raw.iter().filter(|b| **b != 0).count() * 100 / raw.len()) as u32)
+            })
+            .collect();
+        self.renderer.work.report(&filled, out);
     }
 
     /// Het programma biedt een beeld aan: zet het werk ervoor aan het begin van de rij bij de videokaart.
