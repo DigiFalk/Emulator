@@ -64,6 +64,8 @@ pub struct Session {
     pub pad: Arc<Mutex<Pad>>,
     pub result: JoinHandle<Result<(), String>>,
     pub stop: Arc<AtomicBool>,
+    /// Aan: het spel staat stil tot dit weer uit gaat.
+    pub pause: Arc<AtomicBool>,
 }
 
 /// Meer wachtende beelden bewaren we niet; dan is het venster bijvoorbeeld verborgen.
@@ -76,6 +78,7 @@ struct Link<F> {
     drift: Arc<AtomicI32>,
     pad: Arc<Mutex<Pad>>,
     stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
     wake: F,
 }
 
@@ -99,6 +102,10 @@ impl<F: Fn()> nx::Host for Link<F> {
         frames.push_back(frame);
         drop(frames);
         (self.wake)();
+        // De kern wacht hier op ons, dus dit is meteen de pauzeknop.
+        while self.pause.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     fn drift(&mut self) -> i32 {
         self.drift.load(Ordering::Relaxed)
@@ -116,7 +123,8 @@ pub fn start_own(path: &Path, sd: PathBuf, fps: u32, wake: impl Fn() + Send + 's
     let (tx, text) = sync_channel(256);
     let (frames, pad, stop, progress) = (Arc::default(), Arc::default(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
     let drift = Arc::new(AtomicI32::new(0));
-    let mut link = Link { drift: drift.clone(), text: tx, frames: Arc::clone(&frames), pad: Arc::clone(&pad), stop: stop.clone(), wake };
+    let pause = Arc::new(AtomicBool::new(false));
+    let mut link = Link { pause: pause.clone(), drift: drift.clone(), text: tx, frames: Arc::clone(&frames), pad: Arc::clone(&pad), stop: stop.clone(), wake };
     let done = progress.clone();
     let result = std::thread::spawn(move || {
         let stop = link.stop.clone();
@@ -138,7 +146,7 @@ pub fn start_own(path: &Path, sd: PathBuf, fps: u32, wake: impl Fn() + Send + 's
         let _ = write_report(&name, &machine, prepared, start.elapsed(), &result);
         result
     });
-    Ok(Session { text, frames, progress, drift, pad, result, stop })
+    Ok(Session { text, frames, progress, drift, pad, result, stop, pause })
 }
 
 /// Oude consoles lopen altijd op hun eigen tempo van 60 beelden per seconde.
@@ -187,7 +195,8 @@ pub fn start_retro(path: &Path, save: SaveFile, volume: u32, wake: impl Fn() + S
     let (tx, text) = sync_channel(256);
     let (frames, pad, stop, drift) = (Arc::default(), Arc::default(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicI32::new(0)));
     let progress = Arc::new(AtomicU32::new(0));
-    let mut link = Link { drift: drift.clone(), text: tx, frames: Arc::clone(&frames), pad: Arc::clone(&pad), stop: stop.clone(), wake };
+    let pause = Arc::new(AtomicBool::new(false));
+    let mut link = Link { pause: pause.clone(), drift: drift.clone(), text: tx, frames: Arc::clone(&frames), pad: Arc::clone(&pad), stop: stop.clone(), wake };
     let done = progress.clone();
     let result = std::thread::spawn(move || {
         let old = save.load()?;
@@ -198,24 +207,38 @@ pub fn start_retro(path: &Path, save: SaveFile, volume: u32, wake: impl Fn() + S
         let _ = report.write(&name, &result);
         result
     });
-    Session { text, frames, progress, drift, pad, result, stop }
+    Session { text, frames, progress, drift, pad, result, stop, pause }
+}
+
+/// Welke Switch-knoppen welke knop van een Game Boy indrukken. `L` en `R` heeft
+/// alleen de Advance.
+const RETRO_BUTTONS: [(&str, u64, u16); 10] = {
+    use nx::input::button::*;
+    [
+        ("A", A, Keys::A),
+        ("B", B | Y, Keys::B),
+        ("L", L | ZL, Keys::L),
+        ("R", R | ZR, Keys::R),
+        ("Start", PLUS, Keys::START),
+        ("Select", MINUS, Keys::SELECT),
+        ("Omhoog", UP, Keys::UP),
+        ("Omlaag", DOWN, Keys::DOWN),
+        ("Links", LEFT, Keys::LEFT),
+        ("Rechts", RIGHT, Keys::RIGHT),
+    ]
+};
+
+/// De knoppen van een console, met de Switch-knoppen waar ze onder zitten.
+pub fn console_buttons(system: &str) -> Vec<(&'static str, u64)> {
+    if system == "switch" {
+        return crate::gamepad::BUTTONS.iter().map(|b| (b.1, b.0)).collect();
+    }
+    let missing = if system == "gba" { 0 } else { Keys::L | Keys::R };
+    RETRO_BUTTONS.iter().filter(|b| b.2 & missing == 0).map(|b| (b.0, b.1)).collect()
 }
 
 fn retro_keys(pad: &Pad) -> Keys {
-    use nx::input::button::*;
-    let map = [
-        (A, Keys::A),
-        (B | Y, Keys::B),
-        (MINUS, Keys::SELECT),
-        (PLUS, Keys::START),
-        (RIGHT, Keys::RIGHT),
-        (LEFT, Keys::LEFT),
-        (UP, Keys::UP),
-        (DOWN, Keys::DOWN),
-        (R | ZR, Keys::R),
-        (L | ZL, Keys::L),
-    ];
-    let mut keys = map.iter().filter(|(from, _)| pad.buttons & from != 0).fold(0, |all, (_, to)| all | to);
+    let mut keys = RETRO_BUTTONS.iter().filter(|(_, from, _)| pad.buttons & from != 0).fold(0, |all, (_, _, to)| all | to);
     for (on, key) in [(pad.left[0] > 0.5, Keys::RIGHT), (pad.left[0] < -0.5, Keys::LEFT), (pad.left[1] > 0.5, Keys::UP), (pad.left[1] < -0.5, Keys::DOWN)] {
         keys |= if on { key } else { 0 };
     }
@@ -386,5 +409,25 @@ fn make_executable(_exe: &Path) {
         if let Ok(meta) = fs::metadata(_exe) {
             let _ = fs::set_permissions(_exe, fs::Permissions::from_mode(meta.permissions().mode() | 0o100));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_matches_what_the_game_gets() {
+        for (system, count) in [("gb", 8), ("gba", 10)] {
+            let buttons = console_buttons(system);
+            assert_eq!(buttons.len(), count);
+            for (name, targets) in buttons {
+                let wanted = RETRO_BUTTONS.iter().find(|b| b.0 == name).unwrap().2;
+                for bit in (0..64).map(|i| 1 << i).filter(|bit| targets & bit != 0) {
+                    assert_eq!(retro_keys(&Pad { buttons: bit, ..Default::default() }).0, wanted, "{name}");
+                }
+            }
+        }
+        assert_eq!(console_buttons("switch").len(), 16);
     }
 }

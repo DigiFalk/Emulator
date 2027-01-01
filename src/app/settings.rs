@@ -1,5 +1,6 @@
 //! Het instellingenmenu. Alles is met controller, toetsenbord en aanraking te bedienen.
 
+use super::buttons::{self, button as pad_button, Mark};
 use super::{title_font, App};
 use crate::config::{Config, Folder};
 use crate::device::{self, Level};
@@ -314,8 +315,8 @@ impl App {
             })
         });
         match pressed {
-            // Escape sluit een spel af en F11 wisselt het beeld; die blijven vrij.
-            Some(Key::Escape | Key::F11) => self.stop_waiting(),
+            // Escape sluit een spel af, F1 toont de knoppen en F11 wisselt het beeld; die blijven vrij.
+            Some(Key::Escape | Key::F1 | Key::F11) => self.stop_waiting(),
             Some(key) => {
                 self.stop_waiting();
                 assign_key(&mut self.config, target, key);
@@ -394,6 +395,7 @@ impl App {
         }
         let Some(page) = self.settings.as_ref().map(|s| s.page) else { return };
         let (rows, help) = (self.rows(page), self.help(page));
+        let (back, remove) = (self.hint(buttons::EAST), self.hint(buttons::WEST));
         let Some(settings) = &mut self.settings else { return };
         settings.row = settings.row.min(rows.len().saturating_sub(1));
         let look = self.look;
@@ -415,7 +417,7 @@ impl App {
         ui.horizontal(|ui| {
             let title = if page == Page::Device { &self.device.name } else { page.title() };
             ui.label(RichText::new(title).font(title_font(26.0)).color(look.title));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Terug (B)").clicked());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = pad_button(ui, "Terug", &back, look).clicked());
         });
         if !help.is_empty() {
             ui.label(RichText::new(help).color(look.muted));
@@ -469,11 +471,21 @@ impl App {
                 }
                 let mut right = rect.right_center() - vec2(14.0, 0.0);
                 if matches!(row, Row::Folder(_)) {
-                    let button = egui::Rect::from_center_size(rect.right_center() - vec2(86.0, 0.0), vec2(152.0, 34.0));
-                    if ui.put(button, egui::Button::new("Weghalen (X)").fill(look.bg)).clicked() {
+                    let button = egui::Rect::from_center_size(rect.right_center() - vec2(89.0, 0.0), vec2(170.0, 40.0));
+                    let inside = egui::UiBuilder::new().max_rect(button).layout(Layout::right_to_left(Align::Center));
+                    if pad_button(&mut ui.new_child(inside), "Weghalen", &remove, look).clicked() {
                         removed = Some(*row);
                     }
                     right.x = button.left() - 14.0;
+                }
+                if let (Row::Button(b), Page::Pad, None) = (row, page, waiting) {
+                    let place = info.as_ref().zip(codes).and_then(|(info, codes)| Some((info.kind, info.place(codes[*b]?)?)));
+                    if let Some((kind, place)) = place {
+                        let mark = Mark::of(Some(kind), place);
+                        right.x -= mark.width(&painter, 28.0);
+                        mark.paint(&painter, right, 28.0, look);
+                        right.x -= 12.0;
+                    }
                 }
                 let name = painter.text(rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(17.0), look.text);
                 let color = match row {

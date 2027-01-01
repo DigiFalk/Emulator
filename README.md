@@ -150,7 +150,15 @@ De controllers van de handheld en losse controllers worden vanzelf gevonden. Ond
 Controllerknoppen** en **Instellingen > Toetsenbord** kies je per Switch-knop een andere knop of toets;
 voor controllers wordt dat per type onthouden.
 
-In een Switch-programma zijn alle knoppen voor het spel. **Select + Start** (of Escape) brengt je terug
+Overal zie je de knoppen zoals ze op je eigen controller staan: ✕ ○ □ △ en L1/R1 op een PlayStation-controller,
+A/B/X/Y en LB/RB op een Xbox-controller en de meeste handhelds, + en − op een Switch-controller. Zonder
+controller zie je de toetsen. Doet een ander programma (Steam, DS4Windows) alsof je controller een
+Xbox-controller is, dan ziet HRG die ook zo.
+
+Tijdens het spelen open je met **L3 + R3** (beide sticks indrukken), F1 of de knop rechtsboven het
+knoppenoverzicht: welke knop hoort bij welke knop van de console. Het spel staat dan stil.
+
+Verder zijn tijdens het spelen alle knoppen voor het spel. **Select + Start** (of Escape) brengt je terug
 naar de lijst. Standaardtoetsen: X, Z, S, A = A, B, X, Y; Q, W = L, R; 1, 2 = ZL, ZR; Enter = plus;
 Backspace = min. Voor de Game Boys is plus Start en min Select.
 

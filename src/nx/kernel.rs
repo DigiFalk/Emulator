@@ -471,7 +471,13 @@ impl Machine {
             self.refreshes += passed as u64;
             let due = self.refreshes / self.show_every - before;
             match self.os.display.refresh(&mut self.mem, &mut self.os.gpu, due) {
-                Some(Ok(frame)) => host.frame(frame),
+                Some(Ok(frame)) => {
+                    host.frame(frame);
+                    // Stond het spel op pauze, dan is dat geen achterstand.
+                    if now.elapsed() > Duration::from_millis(200) {
+                        self.next_refresh = Instant::now() + refresh;
+                    }
+                }
                 Some(Err(e)) => return Err(Error::Display(e)),
                 None => {}
             }

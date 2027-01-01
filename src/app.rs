@@ -1,6 +1,8 @@
 mod browse;
+mod buttons;
 mod carousel;
 mod look;
+mod overlay;
 mod settings;
 
 use crate::config::Config;
@@ -25,6 +27,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use browse::Browse;
+use buttons::{button as pad_button, Mark};
 use look::{title_font, Decor, Look, DARK};
 use settings::Settings;
 use std::time::{Duration, Instant};
@@ -51,6 +54,23 @@ struct Own {
     running: Option<Instant>,
     /// Waar het beeld op het scherm staat, voor aanraking.
     area: egui::Rect,
+    /// Het knoppenoverzicht staat open en het spel wacht.
+    help: bool,
+    /// Na het overzicht krijgt het spel pas weer knoppen als alles is losgelaten.
+    release: bool,
+    /// Stond de knop voor het overzicht net ook al ingedrukt?
+    held: u64,
+    /// De knop op het scherm voor het overzicht; aanraken is dan niet voor het spel.
+    hint: egui::Rect,
+}
+
+impl Own {
+    fn show_help(&mut self, on: bool) {
+        (self.help, self.release) = (on, true);
+        if let Some(session) = &self.session {
+            session.pause.store(on, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Game die eerst van het netwerk of uit de cloud komt.
@@ -62,6 +82,9 @@ struct Copying {
 
 /// Samen ingedrukt: terug naar de spellenlijst.
 const LEAVE: u64 = button::PLUS | button::MINUS;
+
+/// Samen ingedrukt: het knoppenoverzicht.
+const HELP: u64 = button::STICK_L | button::STICK_R;
 
 /// Zo lang blijft het laadscherm staan als het programma nog niets laat zien.
 const FIRST_PICTURE: Duration = Duration::from_secs(20);
@@ -301,6 +324,10 @@ impl App {
                         game,
                         running: None,
                         area: egui::Rect::NOTHING,
+                        help: false,
+                        release: false,
+                        held: 0,
+                        hint: egui::Rect::NOTHING,
                     });
                 }
                 Err(e) => self.message = Some(e),
@@ -407,17 +434,33 @@ impl App {
         let mut pad = *self.controllers.pad.lock().unwrap();
         let keys = settings::game_keys(&self.config);
         let Some(own) = &mut self.session else { return };
-        let Some(session) = &own.session else { return };
-        let mut leave = false;
+        if own.session.is_none() {
+            return;
+        }
+        let (mut leave, mut toggle) = (false, false);
         ctx.input(|i| {
             pad.buttons |= keys.iter().filter(|(k, _)| i.key_down(*k)).fold(0, |all, (_, b)| all | b);
             leave = i.key_pressed(Key::Escape);
-            pad.touch = i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten().filter(|p| own.area.contains(*p)).map(|p| {
+            toggle = i.key_pressed(Key::F1);
+            pad.touch = i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten().filter(|p| own.area.contains(*p) && !own.hint.contains(*p)).map(|p| {
                 let at = (p - own.area.min) / own.area.size();
                 [(at.x * WIDTH as f32) as u32, (at.y * HEIGHT as f32) as u32]
             });
         });
-        *session.pad.lock().unwrap() = pad;
+        let pressed = pad.buttons;
+        let fresh = pressed & !own.held;
+        toggle |= pressed & HELP == HELP && fresh & HELP != 0;
+        // In het overzicht is teruggaan genoeg om verder te spelen.
+        if own.help && (leave || fresh & (button::A | button::B) != 0) {
+            (toggle, leave) = (true, false);
+        }
+        own.held = pressed;
+        if toggle {
+            own.show_help(!own.help);
+        }
+        let Some(session) = &own.session else { return };
+        own.release &= pressed != 0 || pad.touch.is_some();
+        *session.pad.lock().unwrap() = if own.help || own.release { Default::default() } else { pad };
         if own.running.is_none() && session.progress.load(Ordering::Relaxed) == launch::RUNNING {
             own.running = Some(Instant::now());
         }
@@ -435,7 +478,7 @@ impl App {
                 None => own.picture = Some(ctx.load_texture("spel", image, egui::TextureOptions::LINEAR)),
             }
         }
-        if leave || pad.buttons & LEAVE == LEAVE {
+        if leave || pressed & LEAVE == LEAVE {
             self.close_session();
         }
     }
@@ -528,7 +571,12 @@ impl App {
         ui.label(RichText::new(&own.name).size(26.0).strong());
         ui.label(RichText::new(&own.status).color(if own.session.is_some() { look.muted } else { look.warn }));
         ui.add_space(10.0);
-        let close = ui.button(if own.session.is_some() { "Stoppen (Select + Start)" } else { "Terug (B)" }).clicked();
+        let close = if own.session.is_some() {
+            let marks = self.hint(buttons::SELECT).into_iter().filter(|m| !matches!(m, Mark::Key(_))).chain(self.hint(buttons::START));
+            pad_button(ui, "Stoppen", &marks.collect::<Vec<_>>(), look).clicked()
+        } else {
+            pad_button(ui, "Terug", &self.hint(buttons::EAST), look).clicked()
+        };
         ui.add_space(10.0);
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             ui.label(RichText::new(&own.text).monospace().size(16.0));
@@ -570,21 +618,34 @@ impl App {
         }
     }
 
+    /// De knop op plek `i` van de controller, of de toets als er geen controller is.
+    fn hint(&self, i: usize) -> Vec<Mark> {
+        vec![Mark::of(self.controllers.active.lock().unwrap().as_ref().map(|info| info.kind), i)]
+    }
+
     fn footer(&mut self, ui: &mut egui::Ui) {
         let look = self.look;
         ui.horizontal_centered(|ui| {
-            let list = [("A", "Spelen"), ("LT", "Zoeken"), ("X", "Andere engine"), ("Y", "Vernieuwen"), ("LB/RB", "Platform"), ("Select", "Instellingen"), ("Start", "Afsluiten")];
-            let settings = [("A", "Kiezen"), ("B", "Terug")];
-            for (key, text) in if self.settings.is_some() { &settings[..] } else { &list[..] } {
-                ui.label(RichText::new(*key).strong().color(look.title));
+            use buttons::*;
+            let list = [
+                (&[SOUTH][..], "Spelen"),
+                (&[LT], "Zoeken"),
+                (&[WEST], "Andere engine"),
+                (&[NORTH], "Vernieuwen"),
+                (&[LB, RB], "Platform"),
+            ];
+            let settings = [(&[SOUTH][..], "Kiezen"), (&[EAST], "Terug")];
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (places, text) in if self.settings.is_some() { &settings[..] } else { &list[..] } {
+                places.iter().flat_map(|i| self.hint(*i)).for_each(|mark| mark.show(ui, 24.0, look));
                 ui.label(RichText::new(*text).color(look.muted));
-                ui.add_space(12.0);
+                ui.add_space(8.0);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Afsluiten").clicked() {
+                if pad_button(ui, "Afsluiten", &self.hint(START), look).clicked() {
                     self.confirm_quit = true;
                 }
-                if ui.button("Instellingen").clicked() {
+                if pad_button(ui, "Instellingen", &self.hint(SELECT), look).clicked() {
                     self.open_settings();
                 }
                 let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -600,6 +661,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let look = self.look;
+        let (yes, no) = (self.hint(buttons::SOUTH), self.hint(buttons::EAST));
         if let Some(import) = &self.importing {
             let (done, total) = (import.done.load(Ordering::Relaxed) as f32, import.total.load(Ordering::Relaxed) as f32);
             dialog(ctx, "import", look, |ui| {
@@ -608,7 +670,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.add(egui::ProgressBar::new(done / total.max(1.0)));
                 ui.add_space(8.0);
-                if ui.button("Stoppen (B)").clicked() {
+                if pad_button(ui, "Stoppen", &no, look).clicked() {
                     import.stop.store(true, Ordering::Relaxed);
                 }
             });
@@ -622,7 +684,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.add(egui::ProgressBar::new((done / total.max(1.0)) as f32).text(format!("{:.2} van {:.2} GB", done / GB, total / GB)));
                 ui.add_space(8.0);
-                if ui.button("Stoppen (B)").clicked() {
+                if pad_button(ui, "Stoppen", &no, look).clicked() {
                     copy.stop.store(true, Ordering::Relaxed);
                 }
             });
@@ -631,10 +693,10 @@ impl App {
                 ui.label(RichText::new("Programma afsluiten?").size(20.0));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Afsluiten (A)").clicked() {
+                    if pad_button(ui, "Afsluiten", &yes, look).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if ui.button("Terug (B)").clicked() {
+                    if pad_button(ui, "Terug", &no, look).clicked() {
                         self.confirm_quit = false;
                     }
                 });
@@ -644,7 +706,7 @@ impl App {
                 ui.set_max_width(520.0);
                 ui.label(text);
                 ui.add_space(10.0);
-                if ui.button("Oké (A)").clicked() {
+                if pad_button(ui, "Oké", &yes, look).clicked() {
                     self.message = None;
                 }
             });
@@ -715,7 +777,11 @@ impl eframe::App for App {
             return;
         }
         if self.session.is_some() {
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| self.session_view(ui));
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
+                self.session_view(ui);
+                self.overlay_hint(ui);
+            });
+            self.overlay(ui.ctx());
             return;
         }
         self.decor.paint(ui, look);
