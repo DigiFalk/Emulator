@@ -37,15 +37,16 @@ keys, BIOS of games. Die komen altijd van de gebruiker zelf, van eigen hardware 
 | Beeld dat het programma zelf tekent | werkt; het testprogramma (1280x720, elk beeldpunt door de processor) haalt 57 beelden per seconde op een servercore van 2,6 GHz, met de interpreter 5 |
 | Vast beeldritme: standaard 30 beelden per seconde, altijd even lang in beeld (`src/pacer.rs`) | werkt |
 | Laadscherm: code vooraf vertalen en beelden op voorraad | werkt |
-| Shaders vooraf omzetten | komt samen met de grafische chip |
-| Grafische chip naar Vulkan | nog niet |
+| Grafische chip naar Vulkan (`src/nx/gpu`) | de basis werkt: opdrachten, shaders, texturen, dieptebuffer en doorschijnendheid. Ontbreekt: rekenshaders, geometrie- en tessellatieshaders, MSAA, ASTC-texturen |
+| Shaders vooraf omzetten in het laadscherm | nog niet |
 | Geluid | nog niet |
 | Processorkernen tegelijk laten draaien (nu doet één kern van de pc het werk van alle Switch-kernen) | nog niet |
 | Laden van .nsp/.xci met eigen keys | nog niet |
 
 De processor wordt per instructie vergeleken met qemu (Cortex-A57, het type in de Switch). De
 testbestanden komen uit `tests/nx/build.py`; het homebrew-programma `demo.nro` uit
-`tests/nx/homebrew`. Een NRO draaien zonder venster:
+`tests/nx/homebrew`. De grafische chip wordt getest met `cube.nro`, een kubus die met deko3d getekend wordt;
+daarvoor is een videochip met Vulkan 1.3 nodig. Een NRO draaien zonder venster:
 
 ```bash
 cargo run --release --example nxrun -- tests/nx/data/program-O2.nro

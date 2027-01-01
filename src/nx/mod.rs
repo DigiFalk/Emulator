@@ -4,6 +4,7 @@ pub mod cpu;
 pub mod display;
 pub mod fp;
 mod fs;
+pub mod gpu;
 pub mod input;
 mod ipc;
 mod jit;

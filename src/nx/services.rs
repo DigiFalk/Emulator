@@ -1,6 +1,7 @@
 //! De systeemdiensten die programma's via berichten aanspreken.
 
-use super::display::{Map, HEIGHT, WIDTH};
+use super::display::{HEIGHT, WIDTH};
+use super::gpu;
 use super::fs;
 use super::ipc::{Reply, Request};
 use super::kernel::{Event, Object, Os};
@@ -392,6 +393,9 @@ fn binder(os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
                 os.missing(format!("beeldwachtrij, opdracht {code}"));
                 return Some(Err(UNKNOWN_COMMAND));
             };
+            if let Some(addr) = os.display.offered() {
+                os.gpu.present(mem, addr);
+            }
             req.write_output(mem, 0, &reply).map_err(|_| BAD_MEMORY).map(|_| Reply::default())
         }
         1 => ok(),
@@ -400,103 +404,46 @@ fn binder(os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
     })
 }
 
-const NV_OK: u32 = 0;
-const NV_NOT_IMPLEMENTED: u32 = 1;
-const NV_BAD_PARAMETER: u32 = 4;
-const DEVICES: [&str; 2] = ["/dev/nvmap", "/dev/nvhost-ctrl"];
-
 fn nv(os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
     Some(match req.id {
         0 => {
             let Ok(path) = req.read_input(mem, 0) else { return Some(Err(BAD_MEMORY)) };
             let path = String::from_utf8_lossy(&path);
             let path = path.trim_end_matches('\0');
-            let device = DEVICES.iter().position(|d| *d == path);
-            if device.is_none() {
+            let fd = os.gpu.open(path);
+            if fd.is_none() {
                 os.missing(format!("videodriver {path} (3D-beeld)"));
             }
-            let out = [device.map_or(u32::MAX, |d| d as u32 + 1), if device.is_some() { NV_OK } else { NV_NOT_IMPLEMENTED }];
+            let out = [fd.unwrap_or(u32::MAX), if fd.is_some() { gpu::OK } else { gpu::NOT_IMPLEMENTED }];
             Ok(Reply::data(&out.map(u32::to_le_bytes).concat()))
         }
-        1 => {
+        // 11 heeft losse invoer erbij, 12 losse uitvoer.
+        1 | 11 | 12 => {
             let Ok(mut data) = req.read_input(mem, 0) else { return Some(Err(BAD_MEMORY)) };
-            data.resize(data.len().max(0x20), 0);
-            let status = ioctl(os, req.u32(0), req.u32(4), &mut data);
+            let (fd, request) = (req.u32(0), req.u32(4));
+            data.resize(data.len().max(req.output(0).1.min(0x4000) as usize), 0);
+            let extra = if req.id == 11 { req.read_input(mem, 1) } else { Ok(Vec::new()) };
+            let Ok(extra) = extra else { return Some(Err(BAD_MEMORY)) };
+            let status = os.gpu.ioctl(mem, &mut os.display.maps, fd, request, &mut data, &extra);
             if req.output(0).1 != 0 && req.write_output(mem, 0, &data).is_err() {
+                return Some(Err(BAD_MEMORY));
+            }
+            if req.id == 12 && req.write_output(mem, 1, gpu::extra_output(request, &data)).is_err() {
                 return Some(Err(BAD_MEMORY));
             }
             Ok(Reply::u32(status))
         }
-        2 | 3 | 8 | 13 => Ok(Reply::u32(NV_OK)),
+        2 => {
+            os.gpu.close(req.u32(0));
+            Ok(Reply::u32(gpu::OK))
+        }
+        3 | 8 | 13 => Ok(Reply::u32(gpu::OK)),
         4 => {
-            let handle = os.event(&Event::new(false));
-            Ok(Reply { copy: vec![handle], ..Reply::u32(NV_OK) })
+            let handle = os.event(&os.gpu.event());
+            Ok(Reply { copy: vec![handle], ..Reply::u32(gpu::OK) })
         }
         _ => return None,
     })
-}
-
-fn ioctl(os: &mut Os, fd: u32, request: u32, data: &mut [u8]) -> u32 {
-    let word = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
-    let args = [word(0), word(1), word(2), word(3)];
-    let addr = u64::from(word(6)) | u64::from(word(7)) << 32;
-    let kind = data[16];
-    let maps = &mut os.display.maps;
-    let index = |handle: u32| (handle as usize).wrapping_sub(1);
-    let mut put = |i: usize, v: u32| data[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-    match (fd, request & 0xFFFF) {
-        (1, 0x0101) => {
-            // Aanmaken: grootte in, nummer uit
-            let at = maps.iter().position(Option::is_none).unwrap_or_else(|| {
-                maps.push(None);
-                maps.len() - 1
-            });
-            maps[at] = Some(Map { size: args[0], ..Map::default() });
-            put(1, at as u32 + 1);
-        }
-        (1, 0x0103) => {
-            if maps.get(index(args[0])).copied().flatten().is_none() {
-                return NV_BAD_PARAMETER;
-            }
-            put(1, args[0]);
-        }
-        (1, 0x0104) => match maps.get_mut(index(args[0])) {
-            Some(Some(map)) => (map.addr, map.align, map.kind) = (addr, args[3], kind),
-            _ => return NV_BAD_PARAMETER,
-        },
-        (1, 0x0105) => match maps.get_mut(index(args[0])).and_then(Option::take) {
-            Some(map) => {
-                put(2, map.addr as u32);
-                put(3, (map.addr >> 32) as u32);
-                put(4, map.size);
-                put(5, 0);
-            }
-            None => return NV_BAD_PARAMETER,
-        },
-        (1, 0x0109) => {
-            let Some(map) = maps.get(index(args[0])).copied().flatten() else { return NV_BAD_PARAMETER };
-            put(2, match args[1] {
-                1 => map.size,
-                2 => map.align,
-                3 => map.addr as u32,
-                4 => 0x4000_0000,
-                5 => map.kind as u32,
-                _ => return NV_BAD_PARAMETER,
-            });
-        }
-        (1, 0x010E) => {
-            if maps.get(index(args[1])).copied().flatten().is_none() {
-                return NV_BAD_PARAMETER;
-            }
-            put(0, args[1]);
-        }
-        _ => {
-            let device = DEVICES.get(index(fd)).unwrap_or(&"?");
-            os.missing(format!("videodriver {device}, opdracht {:#06x}", request & 0xFFFF));
-            return NV_NOT_IMPLEMENTED;
-        }
-    }
-    NV_OK
 }
 
 fn fs_proxy(os: &mut Os, req: &Request) -> Option<Answer> {

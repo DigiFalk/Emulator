@@ -1,5 +1,6 @@
 //! Beeldwachtrij (zoals Androids IGraphicBufferProducer) en het omzetten naar gewone pixels.
 
+use super::gpu::Gpu;
 use super::kernel::Event;
 use super::mem::{Fault, Memory};
 use std::collections::VecDeque;
@@ -64,6 +65,8 @@ pub struct Display {
     pub frames: u64,
     /// Gekozen beeld dat nog niet is doorgegeven.
     fresh: Option<usize>,
+    /// Net aangeboden beeld waar de videochip nog niets van weet.
+    offer: Option<u64>,
     pub shown: u64,
     pub missed: u64,
 }
@@ -94,6 +97,7 @@ impl Default for Display {
             vsync: Event::new(false),
             frames: 0,
             fresh: None,
+            offer: None,
             shown: 0,
             missed: 0,
         }
@@ -103,6 +107,16 @@ impl Default for Display {
 impl Display {
     fn update_free(&self) {
         self.free.set(self.slots.iter().any(|s| s.state == State::Free));
+    }
+
+    fn address(&self, buffer: &Buffer) -> Option<u64> {
+        let map = self.maps.get((buffer.map as usize).wrapping_sub(1)).copied().flatten()?;
+        Some(map.addr + u64::from(buffer.offset))
+    }
+
+    /// Het adres van een beeld dat zojuist aangeboden is; geeft het één keer.
+    pub fn offered(&mut self) -> Option<u64> {
+        self.offer.take()
     }
 
     /// Voert een opdracht uit en geeft het antwoordpakket.
@@ -143,7 +157,9 @@ impl Display {
                         s.crop = [input[3], input[4], input[5], input[6]];
                         s.flip = input[8];
                         s.interval = input[11];
+                        let buffer = s.buffer;
                         self.queue.push_back(slot);
+                        self.offer = self.address(&buffer);
                         0
                     }
                     _ => BAD_VALUE,
@@ -215,7 +231,7 @@ impl Display {
 
     /// Wordt 60 keer per seconde aangeroepen. `due` is hoe vaak er sinds de vorige keer een beeld
     /// getoond had moeten worden; dan krijg je het nieuwste, als dat er is.
-    pub fn refresh(&mut self, mem: &mut Memory, due: u64) -> Option<Result<Frame, String>> {
+    pub fn refresh(&mut self, mem: &mut Memory, gpu: &mut Gpu, due: u64) -> Option<Result<Frame, String>> {
         self.vsync.set(true);
         if self.hold > 0 {
             self.hold -= 1;
@@ -231,7 +247,7 @@ impl Display {
         }
         let slot = slot?;
         self.shown += 1;
-        Some(self.pixels(&slot, mem))
+        Some(self.pixels(&slot, mem, gpu))
     }
 
     fn show(&mut self, next: usize) {
@@ -246,27 +262,33 @@ impl Display {
         self.frames += 1;
     }
 
-    fn pixels(&self, slot: &Slot, mem: &mut Memory) -> Result<Frame, String> {
+    fn pixels(&self, slot: &Slot, mem: &mut Memory, gpu: &mut Gpu) -> Result<Frame, String> {
         let b = &slot.buffer;
         let bytes = match b.format {
             1 | 2 | 5 => 4,
             4 | 7 => 2,
             f => return Err(format!("Beeldformaat {f} wordt nog niet ondersteund")),
         };
-        let (width, height, pitch) = (b.width as usize, b.height as usize, b.pitch as usize);
+        let (width, height, mut pitch) = (b.width as usize, b.height as usize, b.pitch as usize);
         let sane = (1..=4096).contains(&width) && (1..=4096).contains(&height) && b.block_log2 <= 5 && pitch >= width * bytes && pitch <= 0x8000;
-        let map = self.maps.get((b.map as usize).wrapping_sub(1)).copied().flatten().filter(|_| sane).ok_or("Ongeldige beeldbuffer")?;
+        let addr = self.address(b).filter(|_| sane).ok_or("Ongeldige beeldbuffer")?;
         let rows = if b.block_linear { height.next_multiple_of(8 << b.block_log2) } else { height };
-        let raw = mem
-            .bytes(map.addr + b.offset as u64, (pitch * rows) as u64)
-            .map_err(|Fault { addr, .. }| format!("Beeldbuffer buiten het geheugen ({addr:#x})"))?;
-        let linear = if b.block_linear {
-            if !pitch.is_multiple_of(64) {
+        // Heeft de videokaart het getekend, dan staat het nog niet in het geheugen van de Switch.
+        let drawn = gpu.picture(addr).filter(|(w, h, data)| *w >= width && *h >= height && data.len() == w * h * bytes);
+        let linear = if let Some((w, _, data)) = drawn {
+            pitch = w * bytes;
+            data
+        } else {
+            let raw = mem
+                .bytes(addr, (pitch * rows) as u64)
+                .map_err(|Fault { addr, .. }| format!("Beeldbuffer buiten het geheugen ({addr:#x})"))?;
+            if !b.block_linear {
+                raw
+            } else if pitch.is_multiple_of(64) {
+                untile(&raw, pitch, height, b.block_log2)
+            } else {
                 return Err("Ongeldige beeldbuffer".into());
             }
-            to_linear(&raw, pitch, height, b.block_log2)
-        } else {
-            raw
         };
         let [left, top, right, bottom] = slot.crop.map(|v| v as usize);
         let (left, top, right, bottom) =
@@ -300,7 +322,7 @@ impl Display {
 }
 
 /// Zet de blokindeling van de videochip (GOB's van 64x8 bytes, "16Bx2") om naar rijen.
-fn to_linear(raw: &[u8], pitch: usize, height: usize, block_log2: u32) -> Vec<u8> {
+fn untile(raw: &[u8], pitch: usize, height: usize, block_log2: u32) -> Vec<u8> {
     let mut out = vec![0; pitch * height];
     let gobs = 1usize << block_log2;
     for (y, line) in out.chunks_exact_mut(pitch).enumerate() {
@@ -338,6 +360,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(to_linear(&raw, pitch, height, log2), expected);
+        assert_eq!(untile(&raw, pitch, height, log2), expected);
     }
 }

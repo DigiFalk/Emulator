@@ -18,6 +18,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 ureq = { version = "3.6.1", default-features = false, features = ["rustls", "platform-verifier"] }
 serde_json = "1.0.158"
 cpal = "0.18"
+ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
 
 [dev-dependencies]
 tempfile = "3"

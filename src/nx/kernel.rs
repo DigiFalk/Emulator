@@ -6,6 +6,7 @@
 use super::cpu::{Cpu, Stop};
 use super::jit::Jit;
 use super::display::{Display, Frame};
+use super::gpu::Gpu;
 use super::input::{self, Pad};
 use super::ipc::{self, Message, Reply};
 use super::mem::{self, Fault, Kind, Memory, PAGE, R, W, X};
@@ -112,6 +113,7 @@ pub struct Os {
     handles: HashMap<u32, Object>,
     next_handle: u32,
     pub display: Display,
+    pub gpu: Gpu,
     /// Seint dat er een bericht van het systeem klaarstaat.
     pub messages: Event,
     queue: VecDeque<u32>,
@@ -257,6 +259,7 @@ impl Machine {
             handles: HashMap::new(),
             next_handle: 0x7FFF,
             display: Display::default(),
+            gpu: Gpu::default(),
             messages: Event::new(false),
             queue: VecDeque::new(),
             sd,
@@ -328,7 +331,7 @@ impl Machine {
 
     /// Wat het programma vroeg en nog niet gebouwd is; voor het logboek.
     pub fn gaps(&self) -> impl Iterator<Item = &str> {
-        self.os.gaps.iter().map(String::as_str)
+        self.os.gaps.iter().chain(&self.os.gpu.gaps).map(String::as_str)
     }
 
     pub fn frames(&self) -> u64 {
@@ -467,7 +470,7 @@ impl Machine {
             let before = self.refreshes / self.show_every;
             self.refreshes += passed as u64;
             let due = self.refreshes / self.show_every - before;
-            match self.os.display.refresh(&mut self.mem, due) {
+            match self.os.display.refresh(&mut self.mem, &mut self.os.gpu, due) {
                 Some(Ok(frame)) => host.frame(frame),
                 Some(Err(e)) => return Err(Error::Display(e)),
                 None => {}

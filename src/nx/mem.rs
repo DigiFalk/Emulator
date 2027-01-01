@@ -60,6 +60,11 @@ pub struct Memory {
     /// Uit deze pagina's is code vertaald; verandert er een, dan gaat `code_version` omhoog.
     code: Vec<u64>,
     code_version: u64,
+    /// Pagina's waarvan de videochip wil weten of ze veranderen, en wanneer dat voor het laatst gebeurde.
+    watched: Vec<u64>,
+    changed: Vec<u32>,
+    change: u32,
+    touches: u64,
     used: Vec<u16>,
     chunks: Vec<*mut u8>,
     /// Vrije hostpagina's; de inhoud wordt bij hergebruik gewist.
@@ -73,7 +78,7 @@ unsafe impl Send for Memory {}
 
 impl Default for Memory {
     fn default() -> Self {
-        Self { table: vec![0; PAGES], fast: vec![0; PAGES * 2], code: vec![0; PAGES / 64], code_version: 0, used: vec![0; PAGES / BLOCK], chunks: Vec::new(), free: Vec::new(), fresh: 0, fresh_end: 0 }
+        Self { table: vec![0; PAGES], fast: vec![0; PAGES * 2], code: vec![0; PAGES / 64], code_version: 0, watched: vec![0; PAGES / 64], changed: vec![0; PAGES], change: 1, touches: 0, used: vec![0; PAGES / BLOCK], chunks: Vec::new(), free: Vec::new(), fresh: 0, fresh_end: 0 }
     }
 }
 
@@ -126,7 +131,50 @@ impl Memory {
             self.used[page / BLOCK] -= 1;
         }
         self.table[page] = entry;
+        self.touch(page);
         self.refresh(page);
+    }
+
+    /// Onthoudt dat deze pagina is veranderd, als iemand daarop let.
+    #[inline(always)]
+    fn touch(&mut self, page: usize) {
+        if self.watched[page / 64] >> (page % 64) & 1 != 0 {
+            self.touched(page);
+        }
+    }
+
+    #[cold]
+    fn touched(&mut self, page: usize) {
+        self.watched[page / 64] &= !(1 << (page % 64));
+        self.changed[page] = self.change;
+        self.touches += 1;
+        self.refresh(page);
+    }
+
+    fn touched_pages(addr: u64, size: u64) -> std::ops::Range<usize> {
+        let end = addr.saturating_add(size).min(LIMIT).div_ceil(PAGE) as usize;
+        ((addr / PAGE) as usize).min(end)..end
+    }
+
+    /// Let vanaf nu op veranderingen in dit gebied; het getal is voor `changed_since`.
+    pub fn watch(&mut self, addr: u64, size: u64) -> u32 {
+        self.change += 1;
+        for page in Self::touched_pages(addr, size) {
+            if self.watched[page / 64] >> (page % 64) & 1 == 0 {
+                self.watched[page / 64] |= 1 << (page % 64);
+                self.refresh(page);
+            }
+        }
+        self.change
+    }
+
+    /// Verandert zolang er iets gebeurt in gebieden waarop gelet wordt.
+    pub fn touches(&self) -> u64 {
+        self.touches
+    }
+
+    pub fn changed_since(&self, addr: u64, size: u64, since: u32) -> bool {
+        self.changed[Self::touched_pages(addr, size)].iter().any(|c| *c >= since)
     }
 
     /// Werkt de snelle weg bij na elke verandering van een ingang.
@@ -134,7 +182,8 @@ impl Memory {
         let entry = self.table[page];
         let delta = (entry & !META).wrapping_sub(page as u64 * PAGE);
         for (half, need) in [R, W].into_iter().enumerate() {
-            self.fast[half * PAGES + page] = if entry & !META != 0 && entry & need != 0 { delta } else { 0 };
+            let watched = need == W && self.watched[page / 64] >> (page % 64) & 1 != 0;
+            self.fast[half * PAGES + page] = if entry & !META != 0 && entry & need != 0 && !watched { delta } else { 0 };
         }
         if self.code[page / 64] >> (page % 64) & 1 != 0 {
             self.code_version += 1;
@@ -365,6 +414,7 @@ impl Memory {
             return self.write_long(addr, bytes);
         }
         let to = self.host(addr, W)?;
+        self.touch((addr / PAGE) as usize);
         // SAFETY: `to` wijst in een pagina van ons en de toegang past binnen die pagina.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) };
         Ok(())
@@ -381,6 +431,7 @@ impl Memory {
         while !bytes.is_empty() {
             let len = bytes.len().min((PAGE - (addr & META)) as usize);
             let to = self.host(addr, need)?;
+            self.touch((addr / PAGE) as usize);
             let (now, later) = bytes.split_at(len);
             // SAFETY: `len` blijft binnen de pagina.
             unsafe { std::ptr::copy_nonoverlapping(now.as_ptr(), to, len) };

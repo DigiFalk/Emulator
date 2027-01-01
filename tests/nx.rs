@@ -101,6 +101,56 @@ fn homebrew_runs_with_picture_and_input() {
     assert_eq!(machine.gaps().collect::<Vec<_>>(), Vec::<&str>::new());
 }
 
+/// Stopt na een paar beelden en bewaart het laatste.
+struct Watcher<'a> {
+    stop: &'a AtomicBool,
+    left: u32,
+    last: Option<Frame>,
+}
+
+impl Host for Watcher<'_> {
+    fn text(&mut self, _: &[u8]) {}
+    fn frame(&mut self, frame: Frame) {
+        self.last = Some(frame);
+        self.left -= 1;
+        self.stop.store(self.left == 0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Een kubus met textuur, licht en dieptebuffer en een doorschijnende driehoek, getekend door de
+/// videochip. Zonder Vulkan 1.3 valt er niets te testen, tenzij HRG_VULKAN_NEEDED gezet is.
+#[test]
+fn graphics_chip_draws_a_cube() {
+    let sd = tempfile::tempdir().unwrap();
+    let mut machine = Machine::load_nro(include_bytes!("nx/data/cube.nro"), sd.path().into()).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut watcher = Watcher { stop: &stop, left: 3, last: None };
+    machine.run(&stop, &mut watcher).unwrap();
+    let gaps: Vec<_> = machine.gaps().collect();
+    if gaps.iter().any(|g| g.starts_with("3D-beeld kan niet")) && std::env::var("HRG_VULKAN_NEEDED").unwrap_or_default().is_empty() {
+        eprintln!("overgeslagen: {gaps:?}");
+        return;
+    }
+    assert_eq!(gaps, Vec::<&str>::new());
+    let frame = watcher.last.unwrap();
+    assert_eq!((frame.width, frame.height), (1280, 720));
+    let at = |x: usize, y: usize| <[u8; 3]>::try_from(&frame.pixels[(y * 1280 + x) * 4..][..3]).unwrap();
+    let near = |x, y, want: [u8; 3]| {
+        let got = at(x, y);
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3), "beeldpunt {x},{y}: {got:?} in plaats van {want:?}");
+    };
+    // Achtergrond, hoek die de shader weglaat, driehoek, doorschijnend over de kubus
+    near(20, 20, [26, 31, 51]);
+    near(98, 640, [26, 31, 51]);
+    near(385, 300, [19, 22, 154]);
+    near(660, 630, [17, 151, 27]);
+    near(500, 420, [31, 80, 94]);
+    // Textuur en licht op twee vlakken, en de rode rand
+    near(690, 400, [160, 120, 40]);
+    near(660, 211, [255, 221, 74]);
+    near(612, 420, [160, 40, 20]);
+}
+
 /// Klaarzetten verandert niets aan de uitkomst, en de helft van de beelden tonen vertraagt niets.
 #[test]
 fn prepared_and_limited_programs_behave_the_same() {
