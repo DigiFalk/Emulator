@@ -15,12 +15,17 @@ pub const CONST_SLOTS: usize = 18;
 /// Opslagbuffers komen na de beelden.
 pub const STORAGE_FIRST: u32 = 64;
 pub const STAGE_BINDINGS: u32 = 80;
+/// Alleen bij rekenprogramma's: beelden om in te schrijven.
+pub const SURFACE_FIRST: u32 = 80;
 const RZ: u64 = 255;
+/// Wat na een punt van wachten voor iedereen zichtbaar moet zijn: buffers, gedeeld geheugen en beelden.
+const SEEN: u32 = 0x8 | 0x40 | 0x100 | 0x800;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Stage {
     Vertex,
     Fragment,
+    Compute,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -43,11 +48,24 @@ pub struct Texture {
     pub shadow: bool,
 }
 
+/// Een beeld waar een rekenprogramma rechtstreeks in leest of schrijft.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Surface {
+    pub slot: u32,
+    pub offset: u32,
+    pub dim: Dim,
+    pub array: bool,
+    /// De ruwe bits, los van wat ze in het formaat betekenen.
+    pub raw: bool,
+}
+
 /// Wat er buiten de code om bepaalt hoe de shader eruit moet zien.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Options {
     /// Soort getallen per beeld, in de volgorde van `Info::textures`.
     pub textures: Vec<Number>,
+    /// Hetzelfde voor `Info::surfaces`.
+    pub surfaces: Vec<Number>,
     /// Hoekpunten: soort getallen per ingang, en of het vierde kanaal 1 moet zijn.
     pub inputs: Vec<(Number, bool)>,
     /// Hoekpunten: welke doorgegeven waarden de pixelshader leest.
@@ -67,6 +85,10 @@ pub struct Info {
     pub textures: Vec<Texture>,
     /// Opslagbuffers: tabel en plek waar adres (8 bytes) en grootte (4 bytes) staan.
     pub storages: Vec<(u32, u32)>,
+    /// Welke daarvan beschreven worden, een bit per buffer.
+    pub written: u32,
+    /// Beelden om in te schrijven, en of dat echt gebeurt.
+    pub surfaces: Vec<(Surface, bool)>,
     /// Hoeveel bytes van elke tabel constanten gebruikt worden.
     pub consts: [u32; CONST_SLOTS],
     /// Algemene ingangen die gelezen worden.
@@ -82,7 +104,8 @@ pub struct Shader {
     pub info: Info,
 }
 
-/// Kopregels van 20 woorden voor de code.
+/// Kopregels van 20 woorden voor de code. Rekenprogramma's hebben die niet; daar staan hier de
+/// maten uit de startopdracht: lokaal geheugen op 1 en 2, gedeeld op 3, en de groep op 4 tot 6.
 pub const HEADER: usize = 20;
 
 pub fn translate(stage: Stage, header: &[u32; HEADER], fetch: impl FnMut(Pc) -> Option<u64>, options: &Options) -> Result<Shader, String> {
@@ -121,6 +144,7 @@ struct Translator<'a> {
     consts: [u32; CONST_SLOTS],
     samplers: Vec<u32>,
     storages: Vec<u32>,
+    surfaces: Vec<u32>,
     /// Waarden die zo uit een tabel constanten komen: tabel en plek.
     loaded: HashMap<u32, (u32, u32)>,
     generics: HashMap<u32, u32>,
@@ -132,6 +156,8 @@ struct Translator<'a> {
     point_size_set: bool,
     /// Lokaal geheugen, als de shader dat gebruikt.
     memory: u32,
+    /// Geheugen dat een groep van een rekenprogramma deelt.
+    shared: u32,
     /// Code van het huidige blok, om waarden terug te zoeken.
     block: Vec<(Pc, u64)>,
     at: usize,
@@ -196,6 +222,7 @@ impl<'a> Translator<'a> {
             consts: [0; CONST_SLOTS],
             samplers: Vec::new(),
             storages: Vec::new(),
+            surfaces: Vec::new(),
             loaded: HashMap::new(),
             generics: HashMap::new(),
             builtins: HashMap::new(),
@@ -204,6 +231,7 @@ impl<'a> Translator<'a> {
             clips_used: false,
             point_size_set: false,
             memory: 0,
+            shared: 0,
             block: Vec::new(),
             at: 0,
             problems: BTreeMap::new(),
@@ -850,10 +878,31 @@ impl<'a> Translator<'a> {
             (0x5C, 0xE8) if form == Form::Imm => self.preds_to_reg(o),
             (0x5C, 0xF0) if form == Form::Imm => self.reg_to_preds(o),
             // MEMBAR en CCTL: volgorde en tussenopslag van geheugen; wij lezen alleen.
+            (0xEF, 0x98) if self.stage == Stage::Compute => {
+                let (scope, how) = (self.u(1), self.u(SEEN));
+                self.b.stmt(op::MEMORY_BARRIER, &[scope, how]);
+                Ok(())
+            }
             (0xEF, 0x98 | 0x60 | 0x80) => Ok(()),
+            (0xF0, 0xA8) if self.stage == Stage::Compute => {
+                if bits(o, 32, 8) != 0x80 {
+                    return Err("BAR van deze soort".into());
+                }
+                let (scope, how) = (self.u(2), self.u(SEEN));
+                self.b.stmt(op::CONTROL_BARRIER, &[scope, scope, how]);
+                Ok(())
+            }
+            (0xEF, 0x48) if self.stage == Stage::Compute => self.local(o, false, true),
+            (0xEF, 0x58) if self.stage == Stage::Compute => self.local(o, true, true),
+            (0xEC, _) if self.stage == Stage::Compute => self.atomic_shared(o),
+            (0xED, _) if self.stage == Stage::Compute => self.atomic_global(o, bits(o, 52, 4), bits(o, 49, 3), o >> 20, Some(o)),
+            (0xEB, 0xF8) if self.stage == Stage::Compute => self.atomic_global(o, bits(o, 23, 3), bits(o, 20, 3), o, None),
+            (0xEE, 0xD8) if self.stage == Stage::Compute => self.stg(o),
+            (0xEB, 0x00..=0x38) if self.stage == Stage::Compute => self.surface(o, sub & 0x20 != 0),
+            (0xEF, 0x10 | 0xD8 | 0xF0) | (0x50, 0xF8) | (0xE0..=0xE2, _) if self.stage == Stage::Compute => Err("tekeninstructie in een rekenprogramma".into()),
             (0x50, 0xF8) => self.quad_add(o),
-            (0xEF, 0x40) => self.local(o, false),
-            (0xEF, 0x50) => self.local(o, true),
+            (0xEF, 0x40) => self.local(o, false, false),
+            (0xEF, 0x50) => self.local(o, true, false),
             (0xEF, 0x10) => self.quad_swap(o),
             (0x50, 0xC8) | (0xF0, 0xC8) => self.system(o),
             (0xEE, 0xD0) => self.ldg(o),
@@ -1520,22 +1569,30 @@ impl<'a> Translator<'a> {
     }
 
     /// LDL en STL: eigen geheugen van de shader, vooral voor lijsten met een berekend nummer.
-    fn local(&mut self, o: u64, store: bool) -> R<()> {
-        let size = (self.header[1] & 0xFF_FFFF) + (self.header[2] & 0xFF_FFFF);
+    fn local(&mut self, o: u64, store: bool, shared: bool) -> R<()> {
+        let size = if shared { self.header[3] } else { (self.header[1] & 0xFF_FFFF) + (self.header[2] & 0xFF_FFFF) };
         let count = (size / 4).clamp(4, 0x4000);
         let array = self.u(count);
         let array = self.b.ty(op::TYPE_ARRAY, &[self.t.u32, array]);
-        if self.memory == 0 {
+        let (memory, class) = if shared {
+            (self.shared_memory(array), storage::WORKGROUP)
+        } else {
+            (self.memory, storage::FUNCTION)
+        };
+        let memory = if memory == 0 {
             let empty = self.b.constant(op::CONSTANT_NULL, array, &[]);
             self.memory = self.b.local(array, empty);
-        }
+            self.memory
+        } else {
+            memory
+        };
         let offset = (bits(o, 20, 24) << 8) as i32 >> 8;
         let (base, offset) = (self.reg(o >> 8), self.u(offset as u32));
         let at = self.uop(op::I_ADD, &[base, offset]);
         let (two, last) = (self.u(2), self.u(count - 1));
         let first = self.uop(op::SHIFT_RIGHT_LOGICAL, &[at, two]);
         let kind = bits(o, 48, 3);
-        let pointer = self.b.pointer(storage::FUNCTION, self.t.u32);
+        let pointer = self.b.pointer(class, self.t.u32);
         let words = match kind {
             0..=4 => 1,
             5 => 2,
@@ -1546,7 +1603,7 @@ impl<'a> Translator<'a> {
             let n = self.u(i);
             let n = self.uop(op::I_ADD, &[first, n]);
             let n = self.b.ext(self.t.u32, std450::U_MIN, &[n, last]);
-            let p = self.b.op(op::ACCESS_CHAIN, pointer, &[self.memory, n]);
+            let p = self.b.op(op::ACCESS_CHAIN, pointer, &[memory, n]);
             // Bytes en halve woorden: welk stuk van het woord.
             let piece = (kind < 4).then(|| {
                 let (three, mask) = (self.u(3), self.u(if kind < 2 { 3 } else { 2 }));
@@ -1639,7 +1696,35 @@ impl<'a> Translator<'a> {
     }
 
     fn system(&mut self, o: u64) -> R<()> {
-        let v = match bits(o, 20, 8) {
+        let n = bits(o, 20, 8);
+        if self.stage == Stage::Compute {
+            let three = self.vec(self.t.u32, 3);
+            let mut axis = |which: u32, i: u32| {
+                let v = self.builtin(storage::INPUT, three, which);
+                let p = self.component(storage::INPUT, self.t.u32, v, i);
+                self.uop(op::LOAD, &[p])
+            };
+            let v = match n {
+                // Alle drie in één woord: 16, 10 en 6 bits.
+                0x20 => {
+                    let [x, y, z] = [0, 1, 2].map(|i| axis(built_in::LOCAL_INVOCATION_ID, i));
+                    let (up, far) = (self.u(16), self.u(26));
+                    let (y, z) = (self.uop(op::SHIFT_LEFT_LOGICAL, &[y, up]), self.uop(op::SHIFT_LEFT_LOGICAL, &[z, far]));
+                    let v = self.uop(op::BITWISE_OR, &[x, y]);
+                    Some(self.uop(op::BITWISE_OR, &[v, z]))
+                }
+                0x21..=0x23 => Some(axis(built_in::LOCAL_INVOCATION_ID, n - 0x21)),
+                0x25..=0x27 => Some(axis(built_in::WORKGROUP_ID, n - 0x25)),
+                0x29..=0x2B => Some(self.u(self.header[4 + n as usize - 0x29])),
+                0x2D..=0x2F => Some(axis(built_in::NUM_WORKGROUPS, n - 0x2D)),
+                _ => None,
+            };
+            if let Some(v) = v {
+                self.set(o, v);
+                return Ok(());
+            }
+        }
+        let v = match n {
             // Richting van Y: 1 is naar beneden.
             0x12 => self.u(1f32.to_bits()),
             0x13 => self.u(0),
@@ -1679,35 +1764,50 @@ impl<'a> Translator<'a> {
 
     /// LDG: lezen uit het hele geheugen. In de praktijk is dat altijd een opslagbuffer waarvan het
     /// programma adres en grootte in de eerste tabel constanten zet; die buffer sluiten we aan.
-    fn ldg(&mut self, o: u64) -> R<()> {
+    /// Geeft de buffer, het byteadres daarin, het nummer van het eerste woord en het aantal woorden.
+    fn global(&mut self, o: u64, more: i32) -> R<(u32, u32, u32, u32)> {
         /// Hier zet de bibliotheek van Nintendo ze neer; andere bibliotheken kiezen een eigen plek.
         const USUAL: std::ops::Range<u32> = 0x110..0x610;
-        let kind = bits(o, 48, 3);
-        let words = match kind {
-            0..=4 => 1,
-            5 => 2,
-            6 => 4,
-            _ => return Err("LDG van deze breedte".into()),
-        };
         if o >> 8 & 255 == RZ {
-            return Err("LDG van een vast adres".into());
+            return Err("geheugen op een vast adres".into());
         }
         let address = self.reg(o >> 8);
         let fits = |id: u32, usual: bool| self.loaded.get(&id).copied().filter(|(slot, offset)| *slot == 0 && offset % 16 == 0 && (!usual || USUAL.contains(offset)));
         let from = self.b.origin(address, |id| fits(id, true)).or_else(|| self.b.origin(address, |id| fits(id, false)));
-        let from = from.ok_or("LDG van een onbekend adres")?;
+        let from = from.ok_or("geheugen op een onbekend adres")?;
         let n = match self.info.storages.iter().position(|s| *s == from) {
             Some(n) => n,
             None => self.add_storage(from)?,
         };
         let buffer = self.storages[n];
+        if (o >> 48) as u32 & 0xFFF8 != 0xEED0 {
+            self.info.written |= 1 << n;
+        }
         let base = self.load_const(from.0, from.1)?;
-        let more = self.u(((bits(o, 20, 24) << 8) as i32 >> 8) as u32);
+        let (more, two) = (self.u(more as u32), self.u(2));
         let at = self.uop(op::I_SUB, &[address, base]);
         let at = self.uop(op::I_ADD, &[at, more]);
-        let two = self.u(2);
         let first = self.uop(op::SHIFT_RIGHT_LOGICAL, &[at, two]);
         let count = self.uop(op::ARRAY_LENGTH, &[buffer, 0]);
+        Ok((buffer, at, first, count))
+    }
+
+    /// Welk stuk van het woord, bij bytes en halve woorden.
+    fn piece(&mut self, kind: u32, at: u32) -> Option<(u32, u32)> {
+        (kind < 4).then(|| {
+            let (three, mask) = (self.u(3), self.u(if kind < 2 { 3 } else { 2 }));
+            let v = self.uop(op::BITWISE_AND, &[at, mask]);
+            (self.uop(op::SHIFT_LEFT_LOGICAL, &[v, three]), self.u(if kind < 2 { 8 } else { 16 }))
+        })
+    }
+
+    fn ldg(&mut self, o: u64) -> R<()> {
+        let kind = bits(o, 48, 3);
+        let words = [1, 1, 1, 1, 1, 2, 4, 0][kind as usize];
+        if words == 0 {
+            return Err("LDG van deze breedte".into());
+        }
+        let (buffer, at, first, count) = self.global(o, (bits(o, 20, 24) << 8) as i32 >> 8)?;
         let pointer = self.b.pointer(storage::STORAGE_BUFFER, self.t.u32);
         let zero = self.u(0);
         for i in 0..words {
@@ -1719,10 +1819,7 @@ impl<'a> Translator<'a> {
             let p = self.b.op(op::ACCESS_CHAIN, pointer, &[buffer, zero, n]);
             let v = self.uop(op::LOAD, &[p]);
             let mut v = self.select(self.t.u32, inside, v, zero);
-            if kind < 4 {
-                let (three, mask) = (self.u(3), self.u(if kind < 2 { 3 } else { 2 }));
-                let byte = self.uop(op::BITWISE_AND, &[at, mask]);
-                let (at, len) = (self.uop(op::SHIFT_LEFT_LOGICAL, &[byte, three]), self.u(if kind < 2 { 8 } else { 16 }));
+            if let Some((at, len)) = self.piece(kind, at) {
                 v = if kind & 1 != 0 {
                     let i = self.as_i(v);
                     let i = self.b.op(op::BIT_FIELD_S_EXTRACT, self.t.i32, &[i, at, len]);
@@ -1738,6 +1835,179 @@ impl<'a> Translator<'a> {
         Ok(())
     }
 
+    /// STG: schrijven in een opslagbuffer.
+    fn stg(&mut self, o: u64) -> R<()> {
+        let kind = bits(o, 48, 3);
+        let words = [1, 1, 1, 1, 1, 2, 4, 0][kind as usize];
+        if words == 0 {
+            return Err("STG van deze breedte".into());
+        }
+        let (buffer, at, first, count) = self.global(o, (bits(o, 20, 24) << 8) as i32 >> 8)?;
+        let values: Vec<u32> = (0..words).map(|i| self.reg_at(o, i)).collect();
+        let pointer = self.b.pointer(storage::STORAGE_BUFFER, self.t.u32);
+        let zero = self.u(0);
+        for (i, mut v) in values.into_iter().enumerate() {
+            let n = self.u(i as u32);
+            let n = self.uop(op::I_ADD, &[first, n]);
+            let on = self.bop(op::U_LESS, &[n, count]);
+            let piece = self.piece(kind, at);
+            let (inside, merge) = (self.b.id(), self.b.id());
+            self.b.stmt(op::SELECTION_MERGE, &[merge, 0]);
+            self.b.stmt(op::BRANCH_CONDITIONAL, &[on, inside, merge]);
+            self.b.label(inside);
+            let p = self.b.op(op::ACCESS_CHAIN, pointer, &[buffer, zero, n]);
+            if let Some((at, len)) = piece {
+                let old = self.uop(op::LOAD, &[p]);
+                v = self.uop(op::BIT_FIELD_INSERT, &[old, v, at, len]);
+            }
+            self.b.stmt(op::STORE, &[p, v]);
+            self.b.stmt(op::BRANCH, &[merge]);
+            self.b.label(merge);
+        }
+        Ok(())
+    }
+
+    fn shared_memory(&mut self, array: u32) -> u32 {
+        if self.shared == 0 {
+            self.shared = self.b.variable(storage::WORKGROUP, array);
+        }
+        self.shared
+    }
+
+    /// Bewerking die in één keer gebeurt, ook als anderen tegelijk bezig zijn.
+    fn atomic(&mut self, p: u32, scope: u32, how: u32, kind: u32, v: u32) -> R<u32> {
+        let code = match (how, kind) {
+            (0, 0 | 1) => op::ATOMIC_I_ADD,
+            (1, 0) => op::ATOMIC_U_MIN,
+            (1, 1) => op::ATOMIC_S_MIN,
+            (2, 0) => op::ATOMIC_U_MAX,
+            (2, 1) => op::ATOMIC_S_MAX,
+            (5, 0 | 1) => op::ATOMIC_AND,
+            (6, 0 | 1) => op::ATOMIC_OR,
+            (7, 0 | 1) => op::ATOMIC_XOR,
+            (8, 0 | 1) => op::ATOMIC_EXCHANGE,
+            _ => return Err(format!("atomische bewerking {how} soort {kind}")),
+        };
+        let (scope, seen) = (self.u(scope), self.u(0));
+        Ok(self.uop(code, &[p, scope, seen, v]))
+    }
+
+    fn atomic_shared(&mut self, o: u64) -> R<()> {
+        let count = (self.header[3] / 4).clamp(4, 0x4000);
+        let array = self.u(count);
+        let array = self.b.ty(op::TYPE_ARRAY, &[self.t.u32, array]);
+        let memory = self.shared_memory(array);
+        let (base, more) = (self.reg(o >> 8), self.u(((bits(o, 30, 22) << 10) as i32 >> 10 << 2) as u32));
+        let at = self.uop(op::I_ADD, &[base, more]);
+        let (two, last, v) = (self.u(2), self.u(count - 1), self.reg(o >> 20));
+        let n = self.uop(op::SHIFT_RIGHT_LOGICAL, &[at, two]);
+        let n = self.b.ext(self.t.u32, std450::U_MIN, &[n, last]);
+        let pointer = self.b.pointer(storage::WORKGROUP, self.t.u32);
+        let p = self.b.op(op::ACCESS_CHAIN, pointer, &[memory, n]);
+        let old = self.atomic(p, 2, bits(o, 52, 4), bits(o, 28, 3), v)?;
+        self.set(o, old);
+        Ok(())
+    }
+
+    /// ATOM, en RED als niemand de oude waarde hoeft.
+    fn atomic_global(&mut self, o: u64, how: u32, kind: u32, value: u64, to: Option<u64>) -> R<()> {
+        let (buffer, _, first, count) = self.global(o, (bits(o, 28, 20) << 12) as i32 >> 12)?;
+        let (zero, one, v) = (self.u(0), self.u(1), self.reg(value));
+        let last = self.uop(op::I_SUB, &[count, one]);
+        let n = self.b.ext(self.t.u32, std450::U_MIN, &[first, last]);
+        let pointer = self.b.pointer(storage::STORAGE_BUFFER, self.t.u32);
+        let p = self.b.op(op::ACCESS_CHAIN, pointer, &[buffer, zero, n]);
+        let old = self.atomic(p, 1, how, kind, v)?;
+        if let Some(to) = to {
+            self.set(to, old);
+        }
+        Ok(())
+    }
+
+    /// SULD en SUST: rechtstreeks lezen en schrijven in een beeld, op hele beeldpunten.
+    fn surface(&mut self, o: u64, store: bool) -> R<()> {
+        let (dim, axes, array) = match bits(o, 32, 4) {
+            0 => (Dim::D1, 1, false),
+            4 => (Dim::D1, 1, true),
+            6 => (Dim::D2, 2, false),
+            8 => (Dim::D2, 2, true),
+            10 => (Dim::D3, 3, false),
+            _ => return Err("beeld schrijven in een buffer".into()),
+        };
+        let raw = bit(o, 52);
+        let (slot, offset) = if bit(o, 51) { (HANDLES, bits(o, 36, 13) * 4) } else { self.const_source(o >> 39).ok_or("beeld uit een onbekend register")? };
+        let surface = Surface { slot, offset, dim, array, raw };
+        let i = match self.info.surfaces.iter().position(|s| s.0 == surface) {
+            Some(i) => i,
+            None => {
+                let i = self.info.surfaces.len();
+                if i >= 16 {
+                    return Err("te veel beelden om in te schrijven".into());
+                }
+                self.info.surfaces.push((surface, false));
+                let ty = self.surface_type(i);
+                let v = self.b.variable(storage::UNIFORM_CONSTANT, ty);
+                self.bind(v, SURFACE_FIRST + i as u32);
+                self.surfaces.push(v);
+                i
+            }
+        };
+        self.info.surfaces[i].1 |= store;
+        let ty = self.surface_type(i);
+        let number = if raw { Number::Uint } else { self.options.surfaces.get(i).copied().unwrap_or_default() };
+        let scalar = self.number_type(number);
+        let vec4 = self.vec(scalar, 4);
+        let image = self.b.op(op::LOAD, ty, &[self.surfaces[i]]);
+        let mut at = self.coords(o >> 8, axes, true);
+        if dim == Dim::D1 {
+            at.push(self.b.constant(op::CONSTANT, self.t.i32, &[0]));
+        }
+        if array {
+            let layer = self.reg((o >> 8 & 255) + axes as u64);
+            at.push(self.as_i(layer));
+        }
+        let whole = self.vec(self.t.i32, at.len() as u32);
+        let at = self.b.op(op::COMPOSITE_CONSTRUCT, whole, &at);
+        // Ruw: 0 tot 4 zijn hooguit één woord, 5 is er twee en 6 vier. Anders een masker per kleur.
+        let mask = if raw { [1, 1, 1, 1, 1, 3, 15, 0][bits(o, 20, 3) as usize] } else { bits(o, 20, 4) };
+        if mask == 0 {
+            return Err("beeld lezen of schrijven met deze breedte".into());
+        }
+        if store {
+            self.b.capability(56);
+            let mut r = 0;
+            let parts: Vec<u32> = (0..4)
+                .map(|c| {
+                    let v = if mask >> c & 1 != 0 {
+                        r += 1;
+                        self.reg_at(o, r - 1)
+                    } else {
+                        self.u(0)
+                    };
+                    if number == Number::Uint { v } else { self.b.op(op::BITCAST, scalar, &[v]) }
+                })
+                .collect();
+            let v = self.b.op(op::COMPOSITE_CONSTRUCT, vec4, &parts);
+            self.b.stmt(op::IMAGE_WRITE, &[image, at, v]);
+        } else {
+            self.b.capability(55);
+            let v = self.b.op(op::IMAGE_READ, vec4, &[image, at]);
+            let parts = std::array::from_fn(|c| {
+                let v = self.b.op(op::COMPOSITE_EXTRACT, scalar, &[v, c as u32]);
+                if number == Number::Uint { v } else { self.as_u(v) }
+            });
+            self.write_mask(o, mask, parts);
+        }
+        Ok(())
+    }
+
+    fn surface_type(&mut self, i: usize) -> u32 {
+        let s = self.info.surfaces[i].0;
+        let number = if s.raw { Number::Uint } else { self.options.surfaces.get(i).copied().unwrap_or_default() };
+        let scalar = self.number_type(number);
+        self.b.ty(op::TYPE_IMAGE, &[scalar, if s.dim == Dim::D3 { 2 } else { 1 }, 0, u32::from(s.array), 0, 2, 0])
+    }
+
     fn add_storage(&mut self, from: (u32, u32)) -> R<usize> {
         let n = self.storages.len();
         if n as u32 >= STAGE_BINDINGS - STORAGE_FIRST {
@@ -1749,7 +2019,9 @@ impl<'a> Translator<'a> {
             self.b.decorate(array, &[decoration::ARRAY_STRIDE, 4]);
             self.b.decorate(whole, &[decoration::BLOCK]);
             self.b.decorate_member(whole, &[0, decoration::OFFSET, 0]);
-            self.b.decorate_member(whole, &[0, decoration::NON_WRITABLE]);
+            if self.stage != Stage::Compute {
+                self.b.decorate_member(whole, &[0, decoration::NON_WRITABLE]);
+            }
         }
         let v = self.b.variable(storage::STORAGE_BUFFER, whole);
         self.bind(v, STORAGE_FIRST + n as u32);
@@ -2103,7 +2375,7 @@ impl<'a> Translator<'a> {
         // Extra's: bias 1, lod 2, afgeleiden 4, vaste verschuiving 8, verschuiving 16
         let (mut mask, mut extra) = (0, Vec::new());
         let mut how = s.how;
-        if self.stage == Stage::Vertex && matches!(how, How::Auto | How::Bias(_)) {
+        if self.stage != Stage::Fragment && matches!(how, How::Auto | How::Bias(_)) {
             how = How::Lod(self.f(0.0));
         }
         match how {
@@ -2515,20 +2787,27 @@ impl<'a> Translator<'a> {
 
     fn finish(mut self) -> Shader {
         self.known.clear();
-        let (model, modes) = match self.stage {
+        let (model, modes, count) = match self.stage {
             Stage::Vertex => {
                 self.end_vertex();
-                (0, vec![])
+                (0, [0, 0, 0, 0], 0)
             }
             Stage::Fragment => {
                 let depth = self.end_fragment();
                 // Oorsprong linksboven; eventueel eigen diepte
-                (4, if depth { vec![7, 12] } else { vec![7] })
+                (4, [7, 12, 0, 0], if depth { 2 } else { 1 })
             }
+            Stage::Compute => (5, [17, self.header[4].max(1), self.header[5].max(1), self.header[6].max(1)], 3),
         };
         self.b.stmt(op::RETURN, &[]);
         debug_assert!(self.t.void != 0);
-        Shader { code: self.b.finish(model, &modes), info: self.info }
+        let modes: &[&[u32]] = match count {
+            0 => &[],
+            1 => &[&modes[..1]],
+            2 => &[&modes[..1], &modes[1..2]],
+            _ => &[&modes[..]],
+        };
+        Shader { code: self.b.finish(model, modes), info: self.info }
     }
 
     fn end_vertex(&mut self) {
@@ -2676,6 +2955,21 @@ mod tests {
             if let Ok(dir) = std::env::var("HRG_SPIRV") {
                 std::fs::write(format!("{dir}/{name}.spv"), made.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
             }
+        }
+    }
+
+    /// Een rekenprogramma met alles erin, gemaakt van `tests/nx/homebrew/shaders/reken.comp`.
+    #[test]
+    fn translates_compute() {
+        let raw = include_bytes!("../../../../tests/nx/data/reken.bin");
+        let fetch = |pc: u32| raw.get(pc as usize..pc as usize + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+        let mut header = [0; HEADER];
+        header[3..7].copy_from_slice(&[132, 8, 4, 1]);
+        let made = translate(Stage::Compute, &header, fetch, &Options::default()).unwrap();
+        assert_eq!((made.info.storages.len(), made.info.written, made.info.textures.len()), (1, 1, 1));
+        assert_eq!(made.info.surfaces.iter().map(|s| (s.0.raw, s.1)).collect::<Vec<_>>(), [(false, true), (false, true), (true, false)]);
+        if let Ok(dir) = std::env::var("HRG_SPIRV") {
+            std::fs::write(format!("{dir}/reken.spv"), made.code.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         }
     }
 }

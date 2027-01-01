@@ -28,6 +28,10 @@ pub struct Abilities {
     pub uniform_align: u64,
     pub storage_align: u64,
     pub border_color: bool,
+    /// In elk soort beeld lezen en schrijven zonder het formaat vooraf te noemen.
+    pub surfaces: bool,
+    /// Alleen een tekenprogramma maken als het al in de verzameling zit.
+    pub only_known: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +61,7 @@ pub struct Buffer {
 pub enum Garbage {
     Image(vk::Image, Piece, Vec<vk::ImageView>),
     Buffer(Buffer),
+    Pipeline(vk::Pipeline),
 }
 
 #[derive(Default)]
@@ -81,6 +86,7 @@ pub struct Vulkan {
     instance: ash::Instance,
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub device: ash::Device,
+    physical: vk::PhysicalDevice,
     queue: vk::Queue,
     memories: vk::PhysicalDeviceMemoryProperties,
     pub can: Abilities,
@@ -167,7 +173,8 @@ impl Vulkan {
             let name = instance.get_physical_device_properties(physical).device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let timeline = device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None).map_err(fail)?;
-            let pipelines = device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).map_err(fail)?;
+            let saved = super::pipelines::saved();
+            let pipelines = device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&saved), None).map_err(fail)?;
             let mut batches: [Batch; BATCHES] = Default::default();
             for batch in &mut batches {
                 let info = vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT);
@@ -181,6 +188,7 @@ impl Vulkan {
                 instance,
                 messenger,
                 device,
+                physical,
                 queue,
                 memories,
                 can,
@@ -264,6 +272,8 @@ impl Vulkan {
                 uniform_align: properties.limits.min_uniform_buffer_offset_alignment.max(16),
                 storage_align: properties.limits.min_storage_buffer_offset_alignment.max(16),
                 border_color: border,
+                only_known: yes(f13.pipeline_creation_cache_control),
+                surfaces: yes(has.shader_storage_image_read_without_format) && yes(has.shader_storage_image_write_without_format),
             };
             let features = vk::PhysicalDeviceFeatures::default()
                 .robust_buffer_access(true)
@@ -271,6 +281,8 @@ impl Vulkan {
                 .dual_src_blend(true)
                 .shader_clip_distance(true)
                 .shader_image_gather_extended(yes(has.shader_image_gather_extended))
+                .shader_storage_image_read_without_format(can.surfaces)
+                .shader_storage_image_write_without_format(can.surfaces)
                 .depth_clamp(can.depth_clamp)
                 .depth_bias_clamp(yes(has.depth_bias_clamp))
                 .sampler_anisotropy(yes(has.sampler_anisotropy))
@@ -283,7 +295,7 @@ impl Vulkan {
                 .texture_compression_etc2(can.etc);
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).shader_demote_to_helper_invocation(true);
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).pipeline_creation_cache_control(can.only_known).shader_demote_to_helper_invocation(true);
             let mut by = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default().vertex_attribute_instance_rate_divisor(true).vertex_attribute_instance_rate_zero_divisor(true);
             let mut edge = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default().custom_border_colors(true).custom_border_color_without_format(true);
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family as u32).queue_priorities(&[1.0])];
@@ -380,6 +392,13 @@ impl Vulkan {
         }
     }
 
+    /// Of de videokaart rechtstreeks in beelden van dit formaat kan schrijven.
+    pub fn can_store(&self, format: vk::Format) -> bool {
+        // SAFETY: alleen een vraag aan de gekozen videokaart.
+        let p = unsafe { self.instance.get_physical_device_format_properties(self.physical, format) };
+        self.can.surfaces && p.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
+    }
+
     /// Buffer die de processor vult; `read` kiest geheugen dat ook snel terug te lezen is.
     pub fn buffer(&mut self, size: u64, read: bool) -> Result<Buffer> {
         use vk::{BufferUsageFlags as U, MemoryPropertyFlags as M};
@@ -427,6 +446,7 @@ impl Vulkan {
                     self.device.destroy_image(image, None);
                     self.release(piece);
                 }
+                Garbage::Pipeline(pipeline) => self.device.destroy_pipeline(pipeline, None),
                 Garbage::Buffer(buffer) => {
                     self.device.destroy_buffer(buffer.vk, None);
                     self.release(buffer.piece);
@@ -572,7 +592,7 @@ impl Vulkan {
             let batch = &mut self.batches[self.now];
             if batch.set == batch.sets.len() {
                 let size = |ty| vk::DescriptorPoolSize { ty, descriptor_count: 4096 };
-                let sizes = [size(vk::DescriptorType::UNIFORM_BUFFER), size(vk::DescriptorType::STORAGE_BUFFER), size(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)];
+                let sizes = [size(vk::DescriptorType::UNIFORM_BUFFER), size(vk::DescriptorType::STORAGE_BUFFER), size(vk::DescriptorType::COMBINED_IMAGE_SAMPLER), size(vk::DescriptorType::STORAGE_IMAGE)];
                 // SAFETY: gewone aanmaak.
                 batch.sets.push(unsafe { self.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1024).pool_sizes(&sizes), None)? });
             }

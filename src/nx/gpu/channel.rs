@@ -265,9 +265,9 @@ impl Channel {
                 0x60..=0x6D => self.inline_write(chip, class, method, values),
                 _ => {
                     self.compute[method as usize] = last;
-                    if matches!(method, 0xAD..=0xAF) {
-                        chip.renderer.work.lost("rekenprogramma (compute)");
-                        chip.missing("videochip: rekenprogramma (compute)");
+                    if method == 0xAF {
+                        self.threed.flush(chip);
+                        self.launch(chip);
                     }
                     if method == 0x6C3 {
                         report(chip, &self.compute);
@@ -290,6 +290,23 @@ impl Channel {
                 }
             }
             _ => chip.missing(format!("videochip: deel {class:#06x}")),
+        }
+    }
+
+    /// Start een rekenprogramma. De opdracht zelf staat in het geheugen.
+    fn launch(&mut self, chip: &mut Chip) {
+        let mut raw = [0; 256];
+        if chip.read(u64::from(self.compute[0xAD]) << 8, &mut raw).is_err() {
+            return chip.missing("videochip: rekenopdracht buiten het geheugen");
+        }
+        let job: [u32; 64] = std::array::from_fn(|i| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+        chip.renderer.compute(chip.mem, chip.space, chip.gaps, &self.compute, &job);
+        // Tot twee seinen als het klaar is.
+        for (i, at) in [(10, 23), (11, 26)] {
+            if job[6] >> i & 1 != 0 {
+                let done = release(chip, u64::from(job[at]) | u64::from(job[at + 1] & 0xFF) << 32, job[at + 2], job[at + 1] >> 31 != 0);
+                chip.check(done, "sein");
+            }
         }
     }
 

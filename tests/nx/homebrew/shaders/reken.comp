@@ -1,0 +1,17 @@
+#version 460
+layout(local_size_x=8,local_size_y=4,local_size_z=1) in;
+layout(std430,binding=0) buffer O { uint som[64]; uint totaal; float fl[]; } o;
+layout(std140,binding=0) uniform U { vec4 k; uvec4 m; } u;
+layout(binding=0) uniform sampler2D t;
+layout(binding=0,rgba8) writeonly uniform image2D w;
+layout(binding=1,r32f) uniform image2D rw;
+shared uint s[32]; shared uint n;
+void main(){
+ uint i=gl_LocalInvocationIndex; if(i==0u) n=0u; barrier();
+ vec4 c=texelFetch(t,ivec2(gl_GlobalInvocationID.xy),0)+textureLod(t,vec2(.5),0.0)*u.k;
+ s[i]=uint(c.x*255.0)+u.m.x; atomicAdd(n,s[i]); barrier(); memoryBarrierShared();
+ imageStore(w,ivec2(gl_GlobalInvocationID.xy),c);
+ imageStore(rw,ivec2(gl_GlobalInvocationID.xy),vec4(float(s[31u-i])));
+ vec4 q=imageLoad(rw,ivec2(0)); 
+ atomicAdd(o.totaal,1u); o.som[gl_WorkGroupID.x*8u+gl_WorkGroupID.y]=n; o.fl[i]=q.x;
+}

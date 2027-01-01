@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 /// Zoveel tekendoelen en redenen komen er in het verslag.
-const SHOWN: usize = 40;
+const SHOWN: usize = 90;
 
 /// Adres, breedte, hoogte en formaat.
 type Target = (u64, u32, u32, vk::Format);
@@ -41,6 +41,8 @@ pub struct Work {
     /// Gelezen woorden uit de opdrachtstroom, en uitgevoerde macro's.
     pub words: u64,
     pub macros: u64,
+    /// Gestarte rekenprogramma's.
+    pub computed: u64,
     speed: Speed,
 }
 
@@ -82,7 +84,7 @@ impl Work {
     }
 
     /// Snelheid sinds het vorige verslag; daarna begint het tellen opnieuw.
-    pub fn speed(&mut self, waited: Duration, out: &mut String) {
+    pub fn speed(&mut self, waited: Duration, converted: u32, out: &mut String) {
         let now = Instant::now();
         let old = std::mem::take(&mut self.speed);
         (self.speed.since, self.speed.last) = (Some(now), old.last);
@@ -91,7 +93,7 @@ impl Work {
         let share = |d: Duration| d.as_secs_f64() * 100.0 / secs;
         let _ = writeln!(
             out,
-            "Laatste {secs:.1} s: {:.1} beelden/s, langste beeld {} ms, videochip {:.0}% van de tijd (wachten op de videokaart {:.0}%), {} tekenprogramma's gemaakt in {} ms",
+            "Laatste {secs:.1} s: {:.1} beelden/s, langste beeld {} ms, videochip {:.0}% van de tijd (wachten op de videokaart {:.0}%), {} tekenprogramma's gemaakt in {} ms, {converted} beelden omgezet",
             f64::from(old.pictures) / secs,
             old.worst.as_millis(),
             share(old.busy),
@@ -124,7 +126,7 @@ impl Work {
             return;
         }
         let _ = writeln!(out, "Videokaart: {}", self.card);
-        let _ = writeln!(out, "Getekend: {draws}, gewist: {clears}, gekopieerd: {blits}, overgeslagen: {lost}");
+        let _ = writeln!(out, "Getekend: {draws}, gewist: {clears}, gekopieerd: {blits}, overgeslagen: {lost}, berekend: {}", self.computed);
         // Is er nog niets aangeboden, dan telt wat er tot nu toe gebeurde.
         let picture = if self.shown.is_empty() { &self.now } else { &self.last };
         if !self.shown.is_empty() {

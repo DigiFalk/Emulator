@@ -18,6 +18,9 @@ pub struct Key {
     pub layout: Layout,
     pub vk: vk::Format,
     pub kind: Kind,
+    /// Om rechtstreeks in te schrijven. Een apart beeld, want zulke beelden zijn op veel
+    /// videokaarten trager om in te tekenen.
+    pub open: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -31,6 +34,7 @@ pub struct View {
     pub layer: u32,
     pub layers: u32,
     pub target: bool,
+    pub open: bool,
 }
 
 pub struct Image {
@@ -62,6 +66,8 @@ pub struct Images {
     newer: Vec<usize>,
     clock: u64,
     epoch: u64,
+    /// Hoe vaak een beeld via het geheugen moest omdat de indeling anders was.
+    pub converted: u32,
 }
 
 /// Snelle vingerafdruk.
@@ -159,9 +165,9 @@ impl Images {
     }
 
     /// Het beeld bij dit stuk geheugen; maakt het als het er nog niet is.
-    pub fn find(&mut self, vk: &mut Vulkan, mem: &mut Memory, cpu: u64, layout: Layout, format: &Format) -> Result<usize> {
+    pub fn find(&mut self, vk: &mut Vulkan, mem: &mut Memory, cpu: u64, layout: Layout, format: &Format, open: bool) -> Result<usize> {
         let real = if unpacked(vk, format) { vk::Format::R8G8B8A8_UNORM } else { base(format) };
-        let key = Key { cpu, layout, vk: real, kind: format.kind };
+        let key = Key { cpu, layout, vk: real, kind: format.kind, open };
         match self.keys.get(&key) {
             Some(id) => Ok(*id),
             None => self.create(vk, mem, key),
@@ -181,6 +187,12 @@ impl Images {
             if !packed {
                 usage |= U::COLOR_ATTACHMENT;
             }
+        }
+        if key.open {
+            usage |= U::STORAGE;
+        }
+        if l.depth > 1 && !packed {
+            flags |= C::TYPE_2D_ARRAY_COMPATIBLE;
         }
         if l.depth == 1 && l.layers >= 6 && l.width == l.height {
             flags |= C::CUBE_COMPATIBLE;
@@ -228,6 +240,7 @@ impl Images {
             return Ok(*v);
         }
         let usage = match (view.target, image.key.kind.is_depth()) {
+            _ if view.open => vk::ImageUsageFlags::STORAGE,
             (false, _) => vk::ImageUsageFlags::SAMPLED,
             (true, false) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             (true, true) => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
@@ -249,9 +262,16 @@ impl Images {
 
     /// Zorgt dat het beeld de nieuwste inhoud heeft.
     pub fn ready(&mut self, vk: &mut Vulkan, mem: &mut Memory, id: usize) -> Result<()> {
+        self.ready_for(vk, mem, id, false)
+    }
+
+    /// Met `over` wordt er zo meteen overheen getekend. Programma's gebruiken hetzelfde geheugen
+    /// achter elkaar voor tussenbeelden van verschillende maten; wat daar in een andere indeling
+    /// stond is dan afgedankt, en omzetten zou alleen maar wachten op de videokaart zijn.
+    pub fn ready_for(&mut self, vk: &mut Vulkan, mem: &mut Memory, id: usize, over: bool) -> Result<()> {
         self.look(vk, mem, id)?;
         if self.get(id).looked != self.clock {
-            self.gather(vk, mem, id)?;
+            self.gather(vk, mem, id, over)?;
             let clock = self.clock;
             self.get_mut(id).looked = clock;
         }
@@ -260,7 +280,7 @@ impl Images {
     }
 
     /// Haalt op wat andere beelden op hetzelfde geheugen aan nieuwers hebben.
-    fn gather(&mut self, vk: &mut Vulkan, mem: &mut Memory, id: usize) -> Result<()> {
+    fn gather(&mut self, vk: &mut Vulkan, mem: &mut Memory, id: usize, over: bool) -> Result<()> {
         let image = self.get(id);
         let (from, to) = (image.key.cpu, image.key.cpu + image.size);
         let near: Vec<usize> = self
@@ -294,7 +314,11 @@ impl Images {
             self.get_mut(id).content = content;
             return Ok(());
         }
+        if over {
+            return Ok(());
+        }
         // Andere indeling: via het geheugen, oudste eerst.
+        self.converted += 1;
         if self.get(id).modified {
             others.push(id);
             others.sort_by_key(|o| self.get(*o).content);

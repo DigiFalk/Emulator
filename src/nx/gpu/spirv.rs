@@ -39,6 +39,8 @@ pub mod op {
     pub const IMAGE_FETCH: u16 = 95;
     pub const IMAGE_GATHER: u16 = 96;
     pub const IMAGE_DREF_GATHER: u16 = 97;
+    pub const IMAGE_READ: u16 = 98;
+    pub const IMAGE_WRITE: u16 = 99;
     pub const IMAGE: u16 = 100;
     pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
     pub const IMAGE_QUERY_LOD: u16 = 105;
@@ -91,6 +93,17 @@ pub mod op {
     pub const BIT_FIELD_U_EXTRACT: u16 = 203;
     pub const BIT_REVERSE: u16 = 204;
     pub const BIT_COUNT: u16 = 205;
+    pub const CONTROL_BARRIER: u16 = 224;
+    pub const MEMORY_BARRIER: u16 = 225;
+    pub const ATOMIC_EXCHANGE: u16 = 229;
+    pub const ATOMIC_I_ADD: u16 = 234;
+    pub const ATOMIC_S_MIN: u16 = 236;
+    pub const ATOMIC_U_MIN: u16 = 237;
+    pub const ATOMIC_S_MAX: u16 = 238;
+    pub const ATOMIC_U_MAX: u16 = 239;
+    pub const ATOMIC_AND: u16 = 240;
+    pub const ATOMIC_OR: u16 = 241;
+    pub const ATOMIC_XOR: u16 = 242;
     pub const LOOP_MERGE: u16 = 246;
     pub const SELECTION_MERGE: u16 = 247;
     pub const LABEL: u16 = 248;
@@ -132,6 +145,7 @@ pub mod storage {
     pub const INPUT: u32 = 1;
     pub const UNIFORM: u32 = 2;
     pub const OUTPUT: u32 = 3;
+    pub const WORKGROUP: u32 = 4;
     pub const FUNCTION: u32 = 7;
     pub const STORAGE_BUFFER: u32 = 12;
 }
@@ -158,6 +172,9 @@ pub mod built_in {
     pub const POINT_COORD: u32 = 16;
     pub const FRONT_FACING: u32 = 17;
     pub const FRAG_DEPTH: u32 = 22;
+    pub const NUM_WORKGROUPS: u32 = 24;
+    pub const WORKGROUP_ID: u32 = 26;
+    pub const LOCAL_INVOCATION_ID: u32 = 27;
     pub const VERTEX_INDEX: u32 = 42;
     pub const INSTANCE_INDEX: u32 = 43;
     pub const BASE_INSTANCE: u32 = 4425;
@@ -328,8 +345,8 @@ impl Builder {
         None
     }
 
-    /// Maakt de module af. `model` is 0 voor hoekpunten en 4 voor pixels.
-    pub fn finish(mut self, model: u32, modes: &[u32]) -> Vec<u32> {
+    /// Maakt de module af. `model` is 0 voor hoekpunten, 4 voor pixels en 5 voor rekenprogramma's.
+    pub fn finish(mut self, model: u32, modes: &[&[u32]]) -> Vec<u32> {
         let void = self.ty(op::TYPE_VOID, &[]);
         let function = self.ty(op::TYPE_FUNCTION, &[void]);
         let (main, first) = (self.id(), self.id());
@@ -351,7 +368,7 @@ impl Builder {
         entry.extend(&self.interface);
         push(&mut out, 15, &entry);
         for mode in modes {
-            push(&mut out, 16, &[main, *mode]);
+            push(&mut out, 16, &[&[main], *mode].concat());
         }
         out.extend(&self.decorations);
         out.extend(&self.globals);

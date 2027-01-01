@@ -6,6 +6,7 @@ mod channel;
 mod draw;
 mod formats;
 mod images;
+mod pipelines;
 pub mod shader;
 mod spirv;
 mod texture;
@@ -361,7 +362,8 @@ impl Gpu {
     pub fn report(&mut self, mem: &mut Memory, look: bool, out: &mut String) {
         const SAMPLE: u64 = 1 << 20;
         let waited = self.renderer.waited();
-        self.renderer.work.speed(waited, out);
+        let converted = self.renderer.converted();
+        self.renderer.work.speed(waited, converted, out);
         let places = if look { self.renderer.work.places() } else { Vec::new() };
         let filled: Vec<_> = places
             .into_iter()

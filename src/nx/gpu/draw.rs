@@ -1,8 +1,9 @@
 //! Zet de stand van de registers om in tekenopdrachten voor de videokaart.
 
-use super::channel::{Draw, Engine3d, Regs};
+use super::channel::{ConstBuffer, Draw, Engine3d, Regs};
 use super::formats::{self, Format, Kind, Number};
 use super::images::{hash, unpacked, Images, View};
+use super::pipelines::Improver;
 use super::shader::{self, Options, Stage, CONST_SLOTS, HANDLES, STAGE_BINDINGS, STORAGE_FIRST};
 use super::texture::Layout;
 use super::textures::{self, compare};
@@ -105,6 +106,11 @@ impl Renderer {
         if let State::Ready(p) = &self.state { p.vk.waited.take() } else { Duration::ZERO }
     }
 
+    /// Hoe vaak een beeld sinds de vorige keer langs het geheugen moest.
+    pub fn converted(&mut self) -> u32 {
+        if let State::Ready(p) = &mut self.state { std::mem::take(&mut p.images.converted) } else { 0 }
+    }
+
     pub fn settle(&mut self, mem: &mut Memory, cpu: u64, len: u64) {
         if let State::Ready(p) = &mut self.state {
             let _ = p.images.settle(&mut p.vk, mem, cpu, len);
@@ -116,6 +122,10 @@ impl Renderer {
     }
     pub fn draw(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, engine: &Engine3d, draw: Draw) {
         self.with(gaps, |p, gaps, work| p.draw(mem, space, gaps, work, engine, draw));
+    }
+    /// Start een rekenprogramma; `job` is de opdracht zoals die in het geheugen staat.
+    pub fn compute(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, regs: &Regs, job: &[u32; 64]) {
+        self.with(gaps, |p, gaps, work| p.compute(mem, space, gaps, work, regs, job));
     }
     pub fn blit(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, regs: &Regs) {
         self.with(gaps, |p, _, work| p.blit(mem, space, work, regs));
@@ -143,6 +153,8 @@ impl Renderer {
 struct Program {
     header: [u32; shader::HEADER],
     code: Vec<u8>,
+    /// Waar in `code` de eerste instructie staat.
+    start: usize,
     info: std::result::Result<shader::Info, String>,
     modules: std::cell::RefCell<HashMap<Options, vk::ShaderModule>>,
 }
@@ -154,7 +166,7 @@ struct Place {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-struct Blend {
+pub struct Blend {
     on: bool,
     color: [u32; 3],
     alpha: [u32; 3],
@@ -162,7 +174,7 @@ struct Blend {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct PipelineKey {
+pub struct PipelineKey {
     shaders: [vk::ShaderModule; 2],
     layout: vk::PipelineLayout,
     /// (ingang, formaat, buffer, plek)
@@ -180,9 +192,20 @@ struct PipelineKey {
     coverage: bool,
 }
 
+/// Na zoveel wijzigingen krijgen gegevens geen eigen buffer meer.
+const CHANGES: u32 = 4;
+
+#[derive(Clone, Copy)]
+enum Spot {
+    /// Eigen buffer, voor wat zelden verandert.
+    Own(Buffer),
+    /// Kopie die alleen in deze beurt geldt.
+    Turn(vk::Buffer, u64, u64),
+}
+
 /// Gegevens voor hoekpunten die tussen beelden blijven staan.
 struct Stored {
-    buffer: Buffer,
+    spot: Spot,
     stamp: u32,
     seen: u64,
     hash: u64,
@@ -208,14 +231,19 @@ struct Shot {
     serial: u64,
 }
 
+/// Voor een rekenprogramma of niet; dan constanten, beelden, opslagbuffers en beelden om in te schrijven.
+type Sockets = (bool, [Vec<u32>; 4]);
+
 struct Painter {
     vk: Vulkan,
     images: Images,
-    places: HashMap<(u64, bool), Place>,
+    places: HashMap<(u64, Stage), Place>,
     programs: HashMap<u64, Rc<Program>>,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    computers: HashMap<vk::ShaderModule, vk::Pipeline>,
+    improver: Improver,
     /// Per gebruikte aansluitingen: constanten, beelden en opslagbuffers.
-    layouts: HashMap<[Vec<u32>; 3], (vk::DescriptorSetLayout, vk::PipelineLayout)>,
+    layouts: HashMap<Sockets, (vk::DescriptorSetLayout, vk::PipelineLayout)>,
     samplers: HashMap<[u32; 8], vk::Sampler>,
     stored: HashMap<(u64, u64, u32), Stored>,
     pass: Option<(Vec<vk::ImageView>, vk::ImageView)>,
@@ -242,11 +270,13 @@ fn place(space: &Space, va: u64, len: u64) -> Go<u64> {
 impl Painter {
     fn new(vk: Vulkan) -> Self {
         Self {
+            improver: Improver::new(vk.device.clone(), vk.pipelines),
             vk,
             images: Images::default(),
             places: HashMap::new(),
             programs: HashMap::new(),
             pipelines: HashMap::new(),
+            computers: HashMap::new(),
             layouts: HashMap::new(),
             samplers: HashMap::new(),
             stored: HashMap::new(),
@@ -268,7 +298,7 @@ impl Painter {
             _ => vk::ImageAspectFlags::DEPTH,
         };
         let same = vk::ComponentSwizzle::IDENTITY;
-        self.images.view(&self.vk, id, View { kind: vk::ImageViewType::TYPE_2D, format: format.vk, aspect, swizzle: [same; 4], level: 0, levels: 1, layer, layers: 1, target: true })
+        self.images.view(&self.vk, id, View { kind: vk::ImageViewType::TYPE_2D, format: format.vk, aspect, swizzle: [same; 4], level: 0, levels: 1, layer, layers: 1, target: true, open: false })
     }
 
     fn targets(&mut self, mem: &mut Memory, space: &Space, regs: &Regs, extra_layer: u32) -> Go<Targets> {
@@ -286,23 +316,23 @@ impl Painter {
             }
             let format = formats::target(surface).ok_or_else(|| format!("tekenformaat {surface:#x}"))?;
             let (mode, layers) = (regs[at + 5], regs[at + 6]);
-            if layers >> 16 & 1 != 0 || mode >> 16 & 1 != 0 {
-                return Err("tekenen in een 3D-beeld".into());
-            }
             let linear = mode >> 12 & 1 != 0;
             let first = regs[at + 8] + extra_layer;
+            // Bij een 3D-beeld zijn de lagen de plakken in de diepte.
+            let solid = !linear && (layers >> 16 & 1 != 0 || mode >> 16 & 1 != 0);
+            let count = (layers & 0xFFFF).max(first + 1);
             let layout = Layout {
                 width: if linear { regs[at + 2] / format.bytes } else { regs[at + 2] },
                 height: regs[at + 3],
-                depth: 1,
-                layers: if linear { 1 } else { (layers & 0xFFFF).max(first + 1) },
+                depth: if solid { count } else { 1 },
+                layers: if linear || solid { 1 } else { count },
                 levels: 1,
                 bytes: format.bytes,
                 block: (1, 1),
                 high: if linear { 0 } else { (mode >> 4 & 15).min(5) },
-                deep: 0,
+                deep: if solid { (mode >> 8 & 15).min(5) } else { 0 },
                 pitch: if linear { regs[at + 2] } else { 0 },
-                stride: if layers & 0xFFFF > 1 || first > 0 { u64::from(regs[at + 7]) << 2 } else { 0 },
+                stride: if !solid && layers & 0xFFFF > 1 || first > 0 { u64::from(regs[at + 7]) << 2 } else { 0 },
             };
             found.push(Some((regs.addr(at), layout, format, first)));
         }
@@ -328,13 +358,13 @@ impl Painter {
         }
         let mut extent = (u32::MAX, u32::MAX);
         let mut open = |t: &mut Self, (va, layout, format, layer): (u64, Layout, Format, u32)| -> Go<(usize, vk::ImageView, Format)> {
-            if !(1..=16384).contains(&layout.width) || !(1..=16384).contains(&layout.height) || layout.layers > 2048 {
+            if !(1..=16384).contains(&layout.width) || !(1..=16384).contains(&layout.height) || layout.layers > 2048 || layout.depth > 2048 {
                 return Err("tekendoel met een rare maat".into());
             }
             extent = (extent.0.min(layout.width), extent.1.min(layout.height));
             let cpu = place(space, va, layout.size() as u64)?;
-            let id = t.images.find(&mut t.vk, mem, cpu, layout, &format)?;
-            t.images.ready(&mut t.vk, mem, id)?;
+            let id = t.images.find(&mut t.vk, mem, cpu, layout, &format, false)?;
+            t.images.ready_for(&mut t.vk, mem, id, true)?;
             let view = t.target_view(id, &format, layer)?;
             Ok((id, view, format))
         };
@@ -445,11 +475,12 @@ impl Painter {
 
     // ---- Shaders ----
 
-    fn program(&mut self, mem: &mut Memory, space: &Space, va: u64, stage: Stage) -> Go<Rc<Program>> {
+    /// `given` is de kop van een rekenprogramma; de andere hebben die voor hun code staan.
+    fn program(&mut self, mem: &mut Memory, space: &Space, va: u64, stage: Stage, given: Option<[u32; shader::HEADER]>) -> Go<Rc<Program>> {
         let (cpu, left) = space.find(va).ok_or("shader buiten het geheugen")?;
-        let key = (cpu, stage == Stage::Fragment);
+        let key = (cpu, stage);
         let touches = mem.touches();
-        if let Some(place) = self.places.get_mut(&key) {
+        if let Some(place) = self.places.get_mut(&key).filter(|p| given.is_none_or(|h| h == p.program.header)) {
             if place.seen == touches {
                 return Ok(place.program.clone());
             }
@@ -461,7 +492,7 @@ impl Painter {
             }
         }
         // Lees in stukken: waar de shader ophoudt blijkt pas bij het volgen van de code.
-        const HEAD: usize = shader::HEADER * 4;
+        let head = if given.is_some() { 0 } else { shader::HEADER * 4 };
         let mut raw: Vec<u8> = Vec::new();
         let mut word = |at: usize| -> Option<u64> {
             while raw.len() < at + 8 {
@@ -473,16 +504,17 @@ impl Painter {
             }
             Some(u64::from_le_bytes(raw[at..at + 8].try_into().unwrap()))
         };
-        word(HEAD - 8).ok_or("shader buiten het geheugen")?;
-        let mut header = [0u32; shader::HEADER];
-        for i in 0..shader::HEADER / 2 {
+        word(0).ok_or("shader buiten het geheugen")?;
+        let mut header = given.unwrap_or_default();
+        for i in 0..head / 8 {
             let v = word(i * 8).unwrap_or(0);
             (header[i * 2], header[i * 2 + 1]) = (v as u32, (v >> 32) as u32);
         }
-        let info = shader::translate(stage, &header, |pc| word(HEAD + pc as usize), &Options::default()).map(|s| s.info);
-        raw.truncate(HEAD + info.as_ref().map_or(4096, |i| i.size as usize));
-        let id = hash(&raw) ^ key.1 as u64;
-        let program = self.programs.entry(id).or_insert_with(|| Rc::new(Program { header, code: raw, info, modules: Default::default() })).clone();
+        let info = shader::translate(stage, &header, |pc| word(head + pc as usize), &Options::default()).map(|s| s.info);
+        raw.truncate(head + info.as_ref().map_or(4096, |i| i.size as usize));
+        let sizes: Vec<u8> = given.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        let id = hash(&raw) ^ hash(&sizes) ^ stage as u64;
+        let program = self.programs.entry(id).or_insert_with(|| Rc::new(Program { header, code: raw, start: head, info, modules: Default::default() })).clone();
         let stamp = mem.watch(cpu, program.code.len() as u64);
         self.places.insert(key, Place { program: program.clone(), stamp, seen: mem.touches() });
         Ok(program)
@@ -492,7 +524,7 @@ impl Painter {
         if let Some(m) = program.modules.borrow().get(&options) {
             return Ok(*m);
         }
-        let code = &program.code[shader::HEADER * 4..];
+        let code = &program.code[program.start..];
         let fetch = |pc: u32| code.get(pc as usize..pc as usize + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
         let made = shader::translate(stage, &program.header, fetch, &options)?;
         // SAFETY: de code komt van onze eigen vertaler.
@@ -545,11 +577,10 @@ impl Painter {
 
     /// Zoekt het beeld en de sampler bij een verwijzing uit de shader.
     #[allow(clippy::too_many_arguments)]
-    fn texture(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, work: &mut Work, engine: &Engine3d, stage: usize, want: &shader::Texture) -> Go<(vk::ImageView, vk::Sampler, Number)> {
-        let regs = &engine.regs;
+    fn texture(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, work: &mut Work, regs: &Regs, consts: &[ConstBuffer], want: &shader::Texture) -> Go<(vk::ImageView, vk::Sampler, Number)> {
         let mut word = |slot: u32, offset: u32| -> Go<u32> {
             let slot = if slot == HANDLES { regs[0x982] & 7 } else { slot };
-            let buffer = engine.consts[stage].get(slot as usize).copied().unwrap_or_default();
+            let buffer = consts.get(slot as usize).copied().unwrap_or_default();
             if offset + 4 > buffer.size {
                 return Ok(0);
             }
@@ -620,7 +651,7 @@ impl Painter {
             return Err("deze soort kubustextuur".into());
         }
         let cpu = place(space, t.va, t.layout.size() as u64)?;
-        let id = self.images.find(&mut self.vk, mem, cpu, t.layout, &t.format)?;
+        let id = self.images.find(&mut self.vk, mem, cpu, t.layout, &t.format, false)?;
         self.images.ready(&mut self.vk, mem, id)?;
         if self.images.must_wait(id) {
             self.vk.pause();
@@ -638,7 +669,7 @@ impl Painter {
         } else {
             t.format.vk
         };
-        let view = View { kind, format, aspect, swizzle: t.swizzle, level: t.first_level, levels: t.levels, layer: t.first_layer, layers, target: false };
+        let view = View { kind, format, aspect, swizzle: t.swizzle, level: t.first_level, levels: t.levels, layer: t.first_layer, layers, target: false, open: false };
         let number = if t.stencil { Number::Uint } else { formats::number(t.format.vk) };
         Ok((self.images.view(&self.vk, id, view)?, number))
     }
@@ -650,40 +681,54 @@ impl Painter {
     fn stored(&mut self, mem: &mut Memory, cpu: u64, len: u64, how: u32, make: &dyn Fn(Vec<u8>) -> (Vec<u8>, Range)) -> Go<(vk::Buffer, u64, Range)> {
         let key = (cpu, len, how);
         let serial = self.vk.serial();
-        let mut changes = 0;
+        let (mut changes, mut old) = (0, None);
         if let Some(s) = self.stored.get_mut(&key) {
+            let same = s.seen == mem.touches() || !mem.changed_since(cpu, len, s.stamp);
             s.used = serial;
-            if s.changes < 4 {
-                if s.seen == mem.touches() || !mem.changed_since(cpu, len, s.stamp) {
-                    s.seen = mem.touches();
-                    return Ok((s.buffer.vk, 0, s.range));
-                }
-                s.stamp = mem.watch(cpu, len);
+            if same {
                 s.seen = mem.touches();
-                let raw = mem.bytes(cpu, len).map_err(|_| "hoekpunten buiten het geheugen")?;
-                if hash(&raw) == s.hash {
-                    return Ok((s.buffer.vk, 0, s.range));
+                match s.spot {
+                    Spot::Own(buffer) => return Ok((buffer.vk, 0, s.range)),
+                    Spot::Turn(buffer, at, turn) if turn == serial => return Ok((buffer, at, s.range)),
+                    // Een hele beurt niet veranderd: dan is een eigen buffer weer het proberen waard.
+                    Spot::Turn(..) => changes = CHANGES - 2,
                 }
-                changes = s.changes + 1;
-                let old = self.stored.remove(&key).expect("net gevonden");
-                self.vk.discard(Garbage::Buffer(old.buffer));
             } else {
-                // Verandert steeds: dan is opletten duurder dan elke keer kopiëren.
-                let (data, range) = make(mem.bytes(cpu, len).map_err(|_| "hoekpunten buiten het geheugen")?);
-                let (buffer, at, to) = self.vk.ring(data.len() as u64, self.vk.can.storage_align)?;
-                to.copy_from_slice(&data);
-                return Ok((buffer, at, range));
+                changes = s.changes + 1;
             }
+            old = Some(s.hash);
         }
         let stamp = mem.watch(cpu, len);
         let raw = mem.bytes(cpu, len).map_err(|_| "hoekpunten buiten het geheugen")?;
-        let print = hash(&raw);
+        // Verandert het steeds, dan is vergelijken duurder dan het is.
+        let print = if changes < CHANGES { hash(&raw) } else { 0 };
+        if let (Some(s), true) = (self.stored.get_mut(&key), old == Some(print) && print != 0) {
+            if let Spot::Own(buffer) = s.spot {
+                (s.stamp, s.seen) = (stamp, mem.touches());
+                return Ok((buffer.vk, 0, s.range));
+            }
+        }
         let (data, range) = make(raw);
-        let buffer = self.vk.buffer((data.len() as u64).max(16), false)?;
-        // SAFETY: nieuwe buffer van minstens deze grootte, zichtbaar voor de processor.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.piece.host, data.len()) };
-        self.stored.insert(key, Stored { buffer, stamp, seen: mem.touches(), hash: print, used: serial, changes, range });
-        Ok((buffer.vk, 0, range))
+        let size = (data.len() as u64).max(16);
+        let spot = if changes < CHANGES {
+            let buffer = self.vk.buffer(size, false)?;
+            // SAFETY: nieuwe buffer van minstens deze grootte, zichtbaar voor de processor.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.piece.host, data.len()) };
+            Spot::Own(buffer)
+        } else {
+            let (buffer, at, to) = self.vk.ring(size, self.vk.can.storage_align.max(self.vk.can.uniform_align))?;
+            to[..data.len()].copy_from_slice(&data);
+            // `ring` begint zo nodig zelf een beurt; daarom hier pas het nummer.
+            Spot::Turn(buffer, at, self.vk.serial())
+        };
+        let new = Stored { spot, stamp, seen: mem.touches(), hash: print, used: serial, changes: changes.min(CHANGES), range };
+        if let Some(Stored { spot: Spot::Own(buffer), .. }) = self.stored.insert(key, new) {
+            self.vk.discard(Garbage::Buffer(buffer));
+        }
+        Ok(match spot {
+            Spot::Own(buffer) => (buffer.vk, 0, range),
+            Spot::Turn(buffer, at, _) => (buffer, at, range),
+        })
     }
 
     // ---- Tekenen ----
@@ -699,8 +744,8 @@ impl Painter {
         }
         // Deel 1 is de gewone hoekpuntshader. Die staat op de chip altijd aan, wat het register ook zegt.
         let code = |n: usize| regs.addr(0x582) + u64::from(regs[0x801 + n * 0x10]);
-        let vertex = self.program(mem, space, code(1), Stage::Vertex)?;
-        let fragment = if on(5) { Some(self.program(mem, space, code(5), Stage::Fragment)?) } else { None };
+        let vertex = self.program(mem, space, code(1), Stage::Vertex, None)?;
+        let fragment = if on(5) { Some(self.program(mem, space, code(5), Stage::Fragment, None)?) } else { None };
         let vertex_info = vertex.info.as_ref().map_err(|e| format!("hoekpuntshader: {e}"))?;
         let fragment_info = fragment.as_ref().map(|f| f.info.as_ref().map_err(|e| format!("pixelshader: {e}"))).transpose()?;
 
@@ -713,7 +758,7 @@ impl Painter {
         let mut pictures: [Vec<(vk::ImageView, vk::Sampler, Number)>; 2] = Default::default();
         for (stage, (info, out)) in [Some(vertex_info), fragment_info].into_iter().zip(&mut pictures).enumerate() {
             for texture in info.iter().flat_map(|i| &i.textures) {
-                out.push(self.texture(mem, space, gaps, work, engine, [0, 4][stage], texture)?);
+                out.push(self.texture(mem, space, gaps, work, regs, &engine.consts[[0, 4][stage]], texture)?);
             }
         }
 
@@ -755,7 +800,7 @@ impl Painter {
         buffers.extend(more.0);
         images.extend(more.1);
         storages.extend(more.2);
-        let (set_layout, layout) = self.layout(&buffers, &images, &storages)?;
+        let (set_layout, layout) = self.layout(false, [&buffers, &images, &storages, &[]])?;
         let set = if buffers.is_empty() && images.is_empty() && storages.is_empty() { None } else { Some(self.vk.descriptor_set(set_layout)?) };
         let mut spots = Vec::with_capacity(buffers.len());
         for b in &buffers {
@@ -763,6 +808,12 @@ impl Painter {
             let info = if stage == 0 { vertex_info } else { fragment_info.unwrap_or(vertex_info) };
             let source = engine.consts[[0, 4][stage]][slot];
             let len = source.size.min(info.consts[slot]).next_multiple_of(4) as usize;
+            // Grote blokken (botten van figuren) worden door veel tekenopdrachten gedeeld.
+            if let Some((cpu, _)) = space.find(source.va).filter(|f| len >= 2048 && f.1 >= len as u64) {
+                let (buffer, offset, _) = self.stored(mem, cpu, len as u64, 0, &padded)?;
+                spots.push(vk::DescriptorBufferInfo { buffer, offset, range: len as u64 });
+                continue;
+            }
             let (buffer, at, to) = self.vk.ring((len as u64).max(16), self.vk.can.uniform_align)?;
             to.fill(0);
             if len > 0 && space.read(mem, source.va, &mut to[..len]).is_err() {
@@ -943,25 +994,34 @@ impl Painter {
         self.draws = 0;
         self.images.waited();
         let serial = self.vk.submit()?;
+        while let Some((key, better)) = self.improver.ready() {
+            if let Some(old) = self.pipelines.insert(key, better) {
+                self.vk.discard(Garbage::Pipeline(old));
+            }
+        }
         let old: Vec<_> = self.stored.iter().filter(|(_, s)| s.used + 60 < serial).map(|(k, _)| *k).collect();
         for key in old {
-            if let Some(s) = self.stored.remove(&key) {
-                self.vk.discard(Garbage::Buffer(s.buffer));
+            if let Some(Stored { spot: Spot::Own(buffer), .. }) = self.stored.remove(&key) {
+                self.vk.discard(Garbage::Buffer(buffer));
             }
         }
         Ok(serial)
     }
 
-    fn layout(&mut self, buffers: &[u32], images: &[u32], storages: &[u32]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout)> {
-        let key = [buffers.to_vec(), images.to_vec(), storages.to_vec()];
+    /// Aansluitingen: constanten, beelden, opslagbuffers en beelden om in te schrijven.
+    fn layout(&mut self, compute: bool, parts: [&[u32]; 4]) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout)> {
+        let key = (compute, parts.map(<[u32]>::to_vec));
         if let Some(l) = self.layouts.get(&key) {
             return Ok(*l);
         }
         let one = |b: &u32, kind| {
-            let stage = if *b < STAGE_BINDINGS { vk::ShaderStageFlags::VERTEX } else { vk::ShaderStageFlags::FRAGMENT };
+            let stage = if compute {
+                vk::ShaderStageFlags::COMPUTE
+            } else if *b < STAGE_BINDINGS { vk::ShaderStageFlags::VERTEX } else { vk::ShaderStageFlags::FRAGMENT };
             vk::DescriptorSetLayoutBinding::default().binding(*b).descriptor_type(kind).descriptor_count(1).stage_flags(stage)
         };
-        let all: Vec<_> = buffers.iter().map(|b| one(b, vk::DescriptorType::UNIFORM_BUFFER)).chain(images.iter().map(|b| one(b, vk::DescriptorType::COMBINED_IMAGE_SAMPLER))).chain(storages.iter().map(|b| one(b, vk::DescriptorType::STORAGE_BUFFER))).collect();
+        let kinds = [vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_IMAGE];
+        let all: Vec<_> = parts.iter().zip(kinds).flat_map(|(list, kind)| list.iter().map(move |b| one(b, kind))).collect();
         // SAFETY: gewone aanmaak.
         let made = unsafe {
             let set = self.vk.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&all), None)?;
@@ -972,108 +1032,208 @@ impl Painter {
     }
 
     fn pipeline(&mut self, key: PipelineKey, work: &mut Work) -> Go<vk::Pipeline> {
+        use vk::PipelineCreateFlags as F;
         if let Some(p) = self.pipelines.get(&key) {
             return Ok(*p);
         }
-        let began = Instant::now();
-        let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(key.shaders[0]).name(c"main")];
-        if key.shaders[1] != vk::ShaderModule::null() {
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(key.shaders[1]).name(c"main"));
-        }
-        let slot = |b: u32| key.bindings.iter().position(|x| x.0 == b).unwrap_or(0) as u32;
-        let attributes: Vec<_> = key.inputs.iter().map(|(location, format, b, offset)| vk::VertexInputAttributeDescription { location: *location, binding: slot(*b), format: *format, offset: *offset }).collect();
-        let bindings: Vec<_> = key
-            .bindings
-            .iter()
-            .enumerate()
-            .map(|(i, (_, per, _))| vk::VertexInputBindingDescription { binding: i as u32, stride: 0, input_rate: if *per { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX } })
-            .collect();
-        let divisors: Vec<_> = key
-            .bindings
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.1 && b.2 != 1)
-            .map(|(i, b)| vk::VertexInputBindingDivisorDescriptionEXT { binding: i as u32, divisor: b.2 })
-            .collect();
-        if !divisors.is_empty() && !self.vk.can.divisor {
+        if key.bindings.iter().any(|b| b.1 && b.2 != 1) && !self.vk.can.divisor {
             return Err("gegevens om de zoveel exemplaren".into());
         }
-        let mut by = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default().vertex_binding_divisors(&divisors);
-        let mut input = vk::PipelineVertexInputStateCreateInfo::default().vertex_attribute_descriptions(&attributes).vertex_binding_descriptions(&bindings);
-        if !divisors.is_empty() {
-            input = input.push_next(&mut by);
-        }
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(key.topology);
-        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(key.clamp)
-            .polygon_mode([vk::PolygonMode::POINT, vk::PolygonMode::LINE, vk::PolygonMode::FILL, vk::PolygonMode::FILL][key.fill as usize & 3])
-            .line_width(1.0);
-        let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1).alpha_to_coverage_enable(key.coverage);
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default().max_depth_bounds(1.0);
-        let blends: Vec<_> = key
-            .blends
-            .iter()
-            .zip(&key.targets)
-            .map(|(b, format)| {
-                let whole = matches!(formats::number(*format), Number::Int | Number::Uint);
-                vk::PipelineColorBlendAttachmentState::default()
-                    .blend_enable(b.on && !whole)
-                    .color_blend_op(equation(b.color[0]))
-                    .src_color_blend_factor(factor(b.color[1]))
-                    .dst_color_blend_factor(factor(b.color[2]))
-                    .alpha_blend_op(equation(b.alpha[0]))
-                    .src_alpha_blend_factor(factor(b.alpha[1]))
-                    .dst_alpha_blend_factor(factor(b.alpha[2]))
-                    .color_write_mask(vk::ColorComponentFlags::from_raw((0..4).map(|c| (b.mask >> (c * 4) & 1) << c).sum()))
-            })
-            .collect();
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends).logic_op_enable(key.logic.is_some()).logic_op(vk::LogicOp::from_raw(key.logic.unwrap_or(3) as i32));
-        use vk::DynamicState as D;
-        let mut changing = vec![
-            D::VIEWPORT,
-            D::SCISSOR,
-            D::BLEND_CONSTANTS,
-            D::DEPTH_BIAS,
-            D::DEPTH_BIAS_ENABLE,
-            D::STENCIL_COMPARE_MASK,
-            D::STENCIL_WRITE_MASK,
-            D::STENCIL_REFERENCE,
-            D::STENCIL_TEST_ENABLE,
-            D::STENCIL_OP,
-            D::CULL_MODE,
-            D::FRONT_FACE,
-            D::DEPTH_TEST_ENABLE,
-            D::DEPTH_WRITE_ENABLE,
-            D::DEPTH_COMPARE_OP,
-            D::PRIMITIVE_RESTART_ENABLE,
-        ];
-        if !key.bindings.is_empty() {
-            changing.push(D::VERTEX_INPUT_BINDING_STRIDE);
-        }
-        let changing = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&changing);
-        let mut rendering = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&key.targets)
-            .depth_attachment_format(key.depth)
-            .stencil_attachment_format(if key.stencil { key.depth } else { vk::Format::UNDEFINED });
-        let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&input)
-            .input_assembly_state(&assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&raster)
-            .multisample_state(&samples)
-            .depth_stencil_state(&depth)
-            .color_blend_state(&blend)
-            .dynamic_state(&changing)
-            .layout(key.layout)
-            .push_next(&mut rendering);
-        // SAFETY: alle onderdelen zijn hierboven compleet ingevuld.
-        let made = unsafe { self.vk.device.create_graphics_pipelines(self.vk.pipelines, &[info], None) };
-        let pipeline = made.map_err(|(_, e)| e)?[0];
+        let began = Instant::now();
+        let (device, cache) = (&self.vk.device, self.vk.pipelines);
+        let known = if self.vk.can.only_known { build(device, cache, &key, F::FAIL_ON_PIPELINE_COMPILE_REQUIRED) } else { Err(vk::Result::PIPELINE_COMPILE_REQUIRED) };
+        let pipeline = match known {
+            Ok(p) => p,
+            // Eerst vlot, de goede versie volgt vanzelf.
+            Err(_) if self.improver.improve(key.clone()) => build(device, cache, &key, F::DISABLE_OPTIMIZATION)?,
+            Err(_) => build(device, cache, &key, F::empty())?,
+        };
         work.built(began.elapsed());
         self.pipelines.insert(key, pipeline);
         Ok(pipeline)
+    }
+
+    // ---- Rekenen ----
+
+    fn compute(&mut self, mem: &mut Memory, space: &Space, gaps: &mut Gaps, work: &mut Work, regs: &Regs, job: &[u32; 64]) -> Go<()> {
+        let groups = [job[12], job[13] & 0xFFFF, job[13] >> 16];
+        if groups.contains(&0) {
+            return Err(Stop::Skip("rekenprogramma zonder groepen"));
+        }
+        let mut header = [0; shader::HEADER];
+        header[1..7].copy_from_slice(&[job[45] & 0xFF_FFFF, job[46] & 0xFF_FFFF, job[17] & 0x3_FFFF, job[18] >> 16, job[19] & 0xFFFF, job[19] >> 16]);
+        let mut consts = [ConstBuffer::default(); CONST_SLOTS];
+        for (i, slot) in consts.iter_mut().take(8).enumerate().filter(|(i, _)| job[20] >> i & 1 != 0) {
+            let high = job[30 + i * 2];
+            *slot = ConstBuffer { va: u64::from(job[29 + i * 2]) | u64::from(high & 0xFF) << 32, size: high >> 15 };
+        }
+        let program = self.program(mem, space, regs.addr(0x582) + u64::from(job[8]), Stage::Compute, Some(header))?;
+        let info = program.info.as_ref().map_err(|e| format!("rekenprogramma: {e}"))?;
+
+        // Beelden om te lezen en om te schrijven
+        let mut pictures = Vec::new();
+        for texture in &info.textures {
+            pictures.push(self.texture(mem, space, gaps, work, regs, &consts, texture)?);
+        }
+        let mut surfaces = Vec::new();
+        for (surface, _) in &info.surfaces {
+            surfaces.push(self.surface(mem, space, regs, &consts, surface)?);
+        }
+        let options = Options { textures: pictures.iter().map(|p| p.2).collect(), surfaces: surfaces.iter().map(|s| s.2).collect(), ..Options::default() };
+        let module = self.module(&program, Stage::Compute, options)?;
+
+        let buffers: Vec<u32> = (0..CONST_SLOTS as u32).filter(|s| info.consts[*s as usize] > 0).collect();
+        let images: Vec<u32> = (0..pictures.len() as u32).map(|t| CONST_SLOTS as u32 + t).collect();
+        let storages: Vec<u32> = (0..info.storages.len() as u32).map(|s| STORAGE_FIRST + s).collect();
+        let open: Vec<u32> = (0..surfaces.len() as u32).map(|s| shader::SURFACE_FIRST + s).collect();
+        let (set_layout, layout) = self.layout(true, [&buffers, &images, &storages, &open])?;
+        let set = self.vk.descriptor_set(set_layout)?;
+        let mut spots = Vec::new();
+        for slot in &buffers {
+            let source = consts[*slot as usize];
+            let len = source.size.min(info.consts[*slot as usize]).next_multiple_of(4) as usize;
+            let (buffer, offset, to) = self.vk.ring((len as u64).max(16), self.vk.can.uniform_align)?;
+            to.fill(0);
+            if len > 0 && space.read(mem, source.va, &mut to[..len]).is_err() {
+                missing(gaps, "constanten buiten het geheugen");
+            }
+            spots.push(vk::DescriptorBufferInfo { buffer, offset, range: (len as u64).max(16) });
+        }
+        // Buffers waar het programma in schrijft: die uitkomst moet terug naar het geheugen.
+        let mut results = Vec::new();
+        for (n, (slot, offset)) in info.storages.iter().enumerate() {
+            let mut raw = [0; 12];
+            let table = consts[*slot as usize];
+            if offset + 12 <= table.size {
+                let _ = space.read(mem, table.va + u64::from(*offset), &mut raw);
+            }
+            let (va, size) = (u64::from_le_bytes(raw[..8].try_into().unwrap()), u32::from_le_bytes(raw[8..].try_into().unwrap()));
+            let Some((cpu, left)) = space.find(va).filter(|_| size > 0) else {
+                if size > 0 {
+                    missing(gaps, "opslagbuffer buiten het geheugen");
+                }
+                let (buffer, offset, to) = self.vk.ring(16, self.vk.can.storage_align)?;
+                to.fill(0);
+                spots.push(vk::DescriptorBufferInfo { buffer, offset, range: 16 });
+                continue;
+            };
+            let len = u64::from(size).min(left).min(128 << 20);
+            self.images.settle(&mut self.vk, mem, cpu, len)?;
+            if info.written >> n & 1 == 0 {
+                let (buffer, offset, _) = self.stored(mem, cpu, len, 0, &padded)?;
+                spots.push(vk::DescriptorBufferInfo { buffer, offset, range: len.next_multiple_of(4) });
+                continue;
+            }
+            let data = mem.bytes(cpu, len).map_err(|_| "opslagbuffer buiten het geheugen")?;
+            let buffer = self.vk.buffer(len.next_multiple_of(4), true)?;
+            // SAFETY: nieuwe buffer van minstens deze grootte, zichtbaar voor de processor.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.piece.host, data.len()) };
+            spots.push(vk::DescriptorBufferInfo { buffer: buffer.vk, offset: 0, range: len.next_multiple_of(4) });
+            results.push((cpu, data, buffer));
+        }
+        let general = vk::ImageLayout::GENERAL;
+        let views: Vec<_> = pictures.iter().map(|(view, sampler, _)| vk::DescriptorImageInfo { sampler: *sampler, image_view: *view, image_layout: general }).collect();
+        let targets: Vec<_> = surfaces.iter().map(|(_, view, _)| vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: *view, image_layout: general }).collect();
+        let base = vk::WriteDescriptorSet::default().dst_set(set);
+        let kinds = buffers.iter().map(|b| (b, vk::DescriptorType::UNIFORM_BUFFER)).chain(storages.iter().map(|b| (b, vk::DescriptorType::STORAGE_BUFFER)));
+        let mut writes: Vec<_> = kinds.zip(&spots).map(|((b, kind), s)| base.dst_binding(*b).descriptor_type(kind).buffer_info(std::slice::from_ref(s))).collect();
+        writes.extend(images.iter().zip(&views).map(|(b, v)| base.dst_binding(*b).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(std::slice::from_ref(v))));
+        writes.extend(open.iter().zip(&targets).map(|(b, v)| base.dst_binding(*b).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(std::slice::from_ref(v))));
+
+        let pipeline = match self.computers.get(&module) {
+            Some(p) => *p,
+            None => {
+                let began = Instant::now();
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+                // SAFETY: programma en aansluitingen horen bij elkaar.
+                let made = unsafe { self.vk.device.create_compute_pipelines(self.vk.pipelines, &[info], None) };
+                let pipeline = made.map_err(|(_, e)| e)?[0];
+                work.built(began.elapsed());
+                self.computers.insert(module, pipeline);
+                self.improver.changed();
+                pipeline
+            }
+        };
+        self.vk.pause();
+        let cmd = self.vk.main()?;
+        self.vk.barrier(cmd);
+        self.images.waited();
+        for ((id, ..), (_, written)) in surfaces.iter().zip(&info.surfaces) {
+            if *written {
+                self.images.begin(*id);
+            }
+        }
+        // SAFETY: alles wat hier gebonden wordt leeft tot deze beurt klaar is.
+        unsafe {
+            let d = &self.vk.device;
+            d.update_descriptor_sets(&writes, &[]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            d.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+        }
+        self.vk.barrier(cmd);
+        work.computed += 1;
+        if results.is_empty() {
+            return Ok(());
+        }
+        // Het programma of een volgende opdracht kan de uitkomst meteen nodig hebben.
+        let serial = self.send()?;
+        self.vk.wait(serial)?;
+        for (cpu, old, buffer) in results {
+            // SAFETY: de videokaart is klaar met deze buffer en hij is minstens zo lang.
+            let new = unsafe { std::slice::from_raw_parts(buffer.piece.host, old.len()) };
+            // Alleen wat veranderde: twee buffers kunnen over elkaar heen liggen.
+            for (i, (a, b)) in old.chunks(64).zip(new.chunks(64)).enumerate() {
+                if a != b {
+                    let _ = mem.write(cpu + i as u64 * 64, b);
+                }
+            }
+            self.vk.discard(Garbage::Buffer(buffer));
+        }
+        Ok(())
+    }
+
+    /// Zoekt het beeld waar een rekenprogramma rechtstreeks in leest of schrijft.
+    fn surface(&mut self, mem: &mut Memory, space: &Space, regs: &Regs, consts: &[ConstBuffer], want: &shader::Surface) -> Go<(usize, vk::ImageView, Number)> {
+        let slot = if want.slot == HANDLES { regs[0x982] & 7 } else { want.slot };
+        let table = consts.get(slot as usize).copied().unwrap_or_default();
+        let mut raw = [0; 4];
+        if want.offset + 4 <= table.size {
+            let _ = space.read(mem, table.va + u64::from(want.offset), &mut raw);
+        }
+        let mut entry = [0; 32];
+        let _ = space.read(mem, regs.addr(0x55D) + u64::from(u32::from_le_bytes(raw) & 0xF_FFFF) * 32, &mut entry);
+        let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(entry[i * 4..i * 4 + 4].try_into().unwrap()));
+        if words.iter().all(|w| *w == 0) {
+            return Err(Stop::Skip("leeg beeld om in te schrijven"));
+        }
+        let t = textures::texture(&words)?;
+        let (kind, layers) = textures::view_kind(&t, want.dim, want.array).ok_or("beeld van een andere soort dan het rekenprogramma wil")?;
+        if t.layout.block != (1, 1) || t.format.kind != Kind::Plain {
+            return Err(format!("schrijven in een beeld met formaat {:?}", t.format.vk).into());
+        }
+        let format = if want.raw {
+            match t.format.bytes {
+                1 => vk::Format::R8_UINT,
+                2 => vk::Format::R16_UINT,
+                4 => vk::Format::R32_UINT,
+                8 => vk::Format::R32G32_UINT,
+                _ => vk::Format::R32G32B32A32_UINT,
+            }
+        } else {
+            t.format.vk
+        };
+        if !self.vk.can_store(format) {
+            return Err(format!("schrijven in een beeld met formaat {format:?} kan deze videokaart niet").into());
+        }
+        let cpu = place(space, t.va, t.layout.size() as u64)?;
+        let id = self.images.find(&mut self.vk, mem, cpu, t.layout, &t.format, true)?;
+        self.images.ready(&mut self.vk, mem, id)?;
+        let same = vk::ComponentSwizzle::IDENTITY;
+        let view = View { kind, format, aspect: vk::ImageAspectFlags::COLOR, swizzle: [same; 4], level: t.first_level, levels: 1, layer: t.first_layer, layers, target: false, open: true };
+        let number = if want.raw { Number::Uint } else { formats::number(format) };
+        Ok((id, self.images.view(&self.vk, id, view)?, number))
     }
 
     // ---- Kopiëren en tonen ----
@@ -1113,7 +1273,7 @@ impl Painter {
         let (sx, sy) = (fixed(0x234) - du * half, fixed(0x236) - dv * half);
         let mut ids = [0; 2];
         for (id, (cpu, layout, format)) in ids.iter_mut().zip([&from, &to]) {
-            *id = self.images.find(&mut self.vk, mem, *cpu, *layout, format)?;
+            *id = self.images.find(&mut self.vk, mem, *cpu, *layout, format, false)?;
             self.images.ready(&mut self.vk, mem, *id)?;
         }
         let corner = |x: f64, y: f64, l: &Layout| vk::Offset3D { x: (x.round() as i32).clamp(0, l.width as i32), y: (y.round() as i32).clamp(0, l.height as i32), z: 0 };
@@ -1201,10 +1361,15 @@ impl Drop for Painter {
     fn drop(&mut self) {
         // SAFETY: eerst wachten tot alles klaar is; daarna gebruikt niemand deze spullen nog.
         unsafe {
+            for p in self.improver.stop() {
+                self.vk.device.destroy_pipeline(p, None);
+            }
             let _ = self.vk.device.device_wait_idle();
             self.images.clear(&mut self.vk);
             for (_, s) in self.stored.drain() {
-                self.vk.discard(Garbage::Buffer(s.buffer));
+                if let Spot::Own(buffer) = s.spot {
+                    self.vk.discard(Garbage::Buffer(buffer));
+                }
             }
             for s in self.shots.drain(..) {
                 self.vk.discard(Garbage::Buffer(s.buffer));
@@ -1214,6 +1379,7 @@ impl Drop for Painter {
                 self.vk.discard(Garbage::Image(image, piece, std::mem::take(&mut views)));
             }
             let d = &self.vk.device;
+            self.computers.values().for_each(|p| d.destroy_pipeline(*p, None));
             self.pipelines.values().for_each(|p| d.destroy_pipeline(*p, None));
             for (set, layout) in self.layouts.values() {
                 d.destroy_pipeline_layout(*layout, None);
@@ -1223,6 +1389,103 @@ impl Drop for Painter {
             self.programs.values().for_each(|p| p.modules.borrow().values().for_each(|m| d.destroy_shader_module(*m, None)));
         }
     }
+}
+
+/// Maakt een tekenprogramma. Kan op elke thread.
+pub fn build(device: &ash::Device, cache: vk::PipelineCache, key: &PipelineKey, flags: vk::PipelineCreateFlags) -> Result<vk::Pipeline> {
+    let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(key.shaders[0]).name(c"main")];
+    if key.shaders[1] != vk::ShaderModule::null() {
+        stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(key.shaders[1]).name(c"main"));
+    }
+    let slot = |b: u32| key.bindings.iter().position(|x| x.0 == b).unwrap_or(0) as u32;
+    let attributes: Vec<_> = key.inputs.iter().map(|(location, format, b, offset)| vk::VertexInputAttributeDescription { location: *location, binding: slot(*b), format: *format, offset: *offset }).collect();
+    let bindings: Vec<_> = key
+        .bindings
+        .iter()
+        .enumerate()
+        .map(|(i, (_, per, _))| vk::VertexInputBindingDescription { binding: i as u32, stride: 0, input_rate: if *per { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX } })
+        .collect();
+    let divisors: Vec<_> = key
+        .bindings
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.1 && b.2 != 1)
+        .map(|(i, b)| vk::VertexInputBindingDivisorDescriptionEXT { binding: i as u32, divisor: b.2 })
+        .collect();
+    let mut by = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default().vertex_binding_divisors(&divisors);
+    let mut input = vk::PipelineVertexInputStateCreateInfo::default().vertex_attribute_descriptions(&attributes).vertex_binding_descriptions(&bindings);
+    if !divisors.is_empty() {
+        input = input.push_next(&mut by);
+    }
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(key.topology);
+    let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(key.clamp)
+        .polygon_mode([vk::PolygonMode::POINT, vk::PolygonMode::LINE, vk::PolygonMode::FILL, vk::PolygonMode::FILL][key.fill as usize & 3])
+        .line_width(1.0);
+    let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1).alpha_to_coverage_enable(key.coverage);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default().max_depth_bounds(1.0);
+    let blends: Vec<_> = key
+        .blends
+        .iter()
+        .zip(&key.targets)
+        .map(|(b, format)| {
+            let whole = matches!(formats::number(*format), Number::Int | Number::Uint);
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(b.on && !whole)
+                .color_blend_op(equation(b.color[0]))
+                .src_color_blend_factor(factor(b.color[1]))
+                .dst_color_blend_factor(factor(b.color[2]))
+                .alpha_blend_op(equation(b.alpha[0]))
+                .src_alpha_blend_factor(factor(b.alpha[1]))
+                .dst_alpha_blend_factor(factor(b.alpha[2]))
+                .color_write_mask(vk::ColorComponentFlags::from_raw((0..4).map(|c| (b.mask >> (c * 4) & 1) << c).sum()))
+        })
+        .collect();
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends).logic_op_enable(key.logic.is_some()).logic_op(vk::LogicOp::from_raw(key.logic.unwrap_or(3) as i32));
+    use vk::DynamicState as D;
+    let mut changing = vec![
+        D::VIEWPORT,
+        D::SCISSOR,
+        D::BLEND_CONSTANTS,
+        D::DEPTH_BIAS,
+        D::DEPTH_BIAS_ENABLE,
+        D::STENCIL_COMPARE_MASK,
+        D::STENCIL_WRITE_MASK,
+        D::STENCIL_REFERENCE,
+        D::STENCIL_TEST_ENABLE,
+        D::STENCIL_OP,
+        D::CULL_MODE,
+        D::FRONT_FACE,
+        D::DEPTH_TEST_ENABLE,
+        D::DEPTH_WRITE_ENABLE,
+        D::DEPTH_COMPARE_OP,
+        D::PRIMITIVE_RESTART_ENABLE,
+    ];
+    if !key.bindings.is_empty() {
+        changing.push(D::VERTEX_INPUT_BINDING_STRIDE);
+    }
+    let changing = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&changing);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&key.targets)
+        .depth_attachment_format(key.depth)
+        .stencil_attachment_format(if key.stencil { key.depth } else { vk::Format::UNDEFINED });
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(flags)
+        .stages(&stages)
+        .vertex_input_state(&input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&samples)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&changing)
+        .layout(key.layout)
+        .push_next(&mut rendering);
+    // SAFETY: alle onderdelen zijn hierboven compleet ingevuld.
+    let made = unsafe { device.create_graphics_pipelines(cache, &[info], None) };
+    made.map(|p| p[0]).map_err(|(_, e)| e)
 }
 
 /// Ingang zonder buffer: altijd (0, 0, 0, 1).

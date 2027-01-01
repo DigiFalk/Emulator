@@ -178,6 +178,29 @@ fn graphics_chip_reads_storage_buffers_and_astc() {
     }
 }
 
+/// Een rekenprogramma dat alles gebruikt, en wissen in een 3D-beeld. Het programma kijkt zelf na of het klopt.
+#[test]
+fn graphics_chip_computes() {
+    struct Listen<'a>(&'a AtomicBool, String);
+    impl Host for Listen<'_> {
+        fn text(&mut self, bytes: &[u8]) {
+            self.1.push_str(std::str::from_utf8(bytes).unwrap());
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let sd = tempfile::tempdir().unwrap();
+    let mut machine = Machine::load_nro(include_bytes!("nx/data/reken.nro"), sd.path().into()).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut listen = Listen(&stop, String::new());
+    machine.run(&stop, &mut listen).unwrap();
+    let gaps: Vec<_> = machine.gaps().collect();
+    if gaps.iter().any(|g| g.contains("3D-beeld kan niet")) && std::env::var("HRG_VULKAN_NEEDED").unwrap_or_default().is_empty() {
+        return;
+    }
+    assert_eq!(gaps, Vec::<&str>::new());
+    assert_eq!(listen.1, "fout 0 0 0 0, totaal 4096\n");
+}
+
 /// Klaarzetten verandert niets aan de uitkomst, en de helft van de beelden tonen vertraagt niets.
 #[test]
 fn prepared_and_limited_programs_behave_the_same() {
@@ -325,4 +348,36 @@ fn online_services_start_but_reach_nothing() {
     let want = "bsd 0\nsocket 1, verbinden -1 101\nlezen -1 11, sluiten 0\nssl 0\nssl-verbinding 0 0, handdruk lukt 0\namiibo 0\nleesplaten 0 0\n";
     assert_eq!(text, want, "{result:?} {gaps:?}");
     assert!(result.is_ok() && gaps.is_empty(), "{result:?} {gaps:?}");
+}
+/// Meten: `HRG_NRO=pad HRG_SEC=10 cargo test --release measure -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure() {
+    let Ok(path) = std::env::var("HRG_NRO") else { return };
+    let seconds = std::env::var("HRG_SEC").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
+    struct Count(usize, Option<Frame>);
+    impl Host for Count {
+        fn text(&mut self, bytes: &[u8]) {
+            print!("{}", String::from_utf8_lossy(bytes));
+        }
+        fn frame(&mut self, frame: Frame) {
+            self.0 += 1;
+            self.1 = Some(frame);
+        }
+    }
+    let sd = tempfile::tempdir().unwrap();
+    let mut machine = Machine::load_nro(&std::fs::read(path).unwrap(), sd.path().into()).unwrap();
+    let (stop, mut count) = (AtomicBool::new(false), Count(0, None));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        println!("{:?}", machine.run(&stop, &mut count));
+    });
+    println!("beelden: {} in {seconds} s", count.0);
+    println!("{}", machine.report());
+    if let (Some(f), Ok(out)) = (count.1, std::env::var("HRG_OUT")) {
+        image::save_buffer(out, &f.pixels, f.width as u32, f.height as u32, image::ColorType::Rgba8).unwrap();
+    }
 }
