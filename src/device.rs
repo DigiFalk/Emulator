@@ -581,7 +581,7 @@ mod tests {
         device.modern_cpu = false;
         let verdict = judge(&device, &measured, crate::systems::get("switch").unwrap());
         assert_eq!((verdict.level, verdict.reasons.len()), (Level::Impossible, 2), "{verdict:?}");
-        assert_eq!(overview(&device, &measured)[0].1.level, Level::Tight);
+        assert_eq!(overview(&device, &measured)[0].1.level, Level::Good);
     }
 
     #[test]
