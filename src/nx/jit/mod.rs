@@ -14,13 +14,18 @@ mod vector;
 mod x86;
 
 #[cfg(target_arch = "x86_64")]
-pub use block::Jit;
+pub use block::{supported, Jit};
 
 /// Op andere processors blijft de interpreter het werk doen.
 #[cfg(not(target_arch = "x86_64"))]
 pub struct Jit {
     never: std::convert::Infallible,
     pub compiled: u64,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn supported() -> bool {
+    false
 }
 
 #[cfg(not(target_arch = "x86_64"))]

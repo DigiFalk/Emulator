@@ -79,6 +79,11 @@ als maar één console dat soort bestand gebruikt.
 Standaard staan de games als 3D-hoesjes op een rij; bladeren kan met stick, pijltjes, muiswiel of door te
 vegen. Liever tegels? **Instellingen > Weergave van games**.
 
+Bij de eerste start meet het programma het apparaat (processor, videochip, geheugen) en toont per console
+of die goed te spelen is, alleen lichte games aankan of niet haalbaar is, met de reden. Later staat dat
+onder **Instellingen > Dit apparaat**, met merk en type van de handheld, of Laptop of Desktop. De Lenovo
+Legion Go is de maatstaf (100%); dat cijfer en de grenzen zijn schattingen (`src/device.rs`).
+
 Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
 
 ## Keys en firmware van je Switch

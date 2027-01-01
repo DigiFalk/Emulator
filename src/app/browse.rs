@@ -2,6 +2,7 @@
 
 use super::look::DARK;
 use super::{title_font, App};
+use crate::device;
 use crate::engine;
 use crate::gamepad::Action;
 use crate::launch;
@@ -320,7 +321,10 @@ impl App {
         let area = vec2(ui.available_width(), 84.0);
         let Some((system, game)) = self.selected() else { return };
         let choice = launch::choose(&self.config, system, &game, &self.installed);
-        let problem = self.game_problem(system, &game);
+        // Kan dit apparaat de console niet aan, dan is dat belangrijker dan wat er verder mist.
+        let verdict = self.config.device.as_ref().map(|m| device::judge(&self.device, m, system));
+        let too_slow = verdict.filter(|v| v.level == device::Level::Impossible).map(|v| format!("Op dit apparaat {}", v.text()));
+        let problem = too_slow.or_else(|| self.game_problem(system, &game));
         ui.allocate_ui(area, |ui| {
             ui.set_min_size(area);
             ui.add(egui::Label::new(RichText::new(&game.name).size(28.0).strong()).truncate());

@@ -39,6 +39,8 @@ pub struct Config {
     /// Laatst gespeelde games, nieuwste eerst.
     pub recent: Vec<PathBuf>,
     pub folders: Vec<Folder>,
+    /// Hoe snel dit apparaat is; leeg tot de eerste start.
+    pub device: Option<crate::device::Measured>,
     /// Eigen knopindeling per controller.
     pub buttons: crate::gamepad::Layouts,
     /// Eigen toetsen: naam van de Switch-knop naar naam van de toets.
@@ -95,6 +97,7 @@ impl Default for Config {
             online_covers: true,
             folders: Vec::new(),
             recent: Vec::new(),
+            device: None,
             buttons: BTreeMap::new(),
             keyboard: BTreeMap::new(),
             engines: BTreeMap::new(),

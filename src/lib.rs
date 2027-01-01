@@ -1,6 +1,7 @@
 pub mod app;
 pub mod config;
 pub mod covers;
+pub mod device;
 pub mod engine;
 pub mod firmware;
 pub mod gamepad;

@@ -5,6 +5,7 @@ mod settings;
 
 use crate::config::Config;
 use crate::covers::Covers;
+use crate::device::{self, Device, Measured};
 use crate::firmware;
 use crate::engine::{self, Installed};
 use crate::gamepad::{self, Action};
@@ -92,6 +93,10 @@ pub struct App {
     ignore_until: Option<Instant>,
     controllers: Arc<gamepad::Shared>,
     pad: Receiver<Action>,
+    device: Device,
+    gl: Option<Arc<eframe::glow::Context>>,
+    /// Meting die nog loopt; de videochip is dan al klaar.
+    measuring: Option<(Measured, Receiver<u32>)>,
 }
 
 /// Venstertje midden in beeld; de rest wordt donkerder.
@@ -137,9 +142,44 @@ impl App {
             ignore_until: None,
             controllers,
             pad,
+            device: device::detect(),
+            gl: cc.gl.clone(),
+            measuring: None,
         };
         app.rescan(&cc.egui_ctx);
+        // De eerste keer, en na een verbouwing, laten we zien wat dit apparaat aankan.
+        let key = app.device.key(&app.gpu_name());
+        if app.config.device.as_ref().is_none_or(|d| d.key != key) {
+            app.measure(&cc.egui_ctx);
+            app.show_device();
+        }
         app
+    }
+
+    fn gpu_name(&self) -> String {
+        self.gl.as_ref().map_or(String::new(), |gl| device::gpu_name(gl))
+    }
+
+    /// Meet dit apparaat: eerst de videochip (dat moet hier), daarna de processor op de achtergrond.
+    fn measure(&mut self, ctx: &egui::Context) {
+        if self.measuring.is_some() {
+            return;
+        }
+        let (gpu, gl, gflops) = self.gl.as_ref().map_or((String::new(), 0, 0), |gl| device::gpu_speed(gl));
+        let measured = Measured { key: self.device.key(&gpu), gpu, gl, cpu: 0, gflops };
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(device::cpu_speed());
+            ctx.request_repaint();
+        });
+        self.measuring = Some((measured, rx));
+    }
+
+    fn poll_measure(&mut self) {
+        let Some(cpu) = self.measuring.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) else { return };
+        self.config.device = self.measuring.take().map(|(m, _)| Measured { cpu, ..m });
+        self.save();
     }
 
     /// Zoekt op de achtergrond, één thread per map.
@@ -585,6 +625,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
+        self.poll_measure();
         self.poll_copy(ctx);
         self.poll_game(ctx);
         self.play(ctx);

@@ -2,6 +2,7 @@
 
 use super::{title_font, App};
 use crate::config::{Config, Folder};
+use crate::device::{self, Level};
 use crate::firmware::Status;
 use crate::gamepad::{Action, BUTTONS};
 use eframe::egui::{self, vec2, Align, Align2, CornerRadius, FontId, Key, Layout, RichText, Sense};
@@ -55,6 +56,7 @@ fn assign_key(config: &mut Config, target: usize, key: Key) {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Main,
+    Device,
     Folders,
     Switch,
     Pad,
@@ -65,6 +67,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Main => "Instellingen",
+            Page::Device => "Dit apparaat",
             Page::Folders => "Mappen met games",
             Page::Switch => "Switch: keys en firmware",
             Page::Pad => "Controllerknoppen",
@@ -81,6 +84,9 @@ enum Row {
     Look,
     View,
     Covers,
+    Measure,
+    /// Hoeveelste console uit het overzicht.
+    Console(usize),
     Root,
     Folder(usize),
     AddFolder,
@@ -94,6 +100,8 @@ enum Row {
 pub struct Settings {
     page: Page,
     row: usize,
+    /// Uit zichzelf geopend bij de eerste start: terug gaat dan naar de games.
+    first: bool,
     /// We wachten op een knop of toets voor deze Switch-knop, tot dit moment.
     waiting: Option<(usize, Instant)>,
     /// Wat er aan keys en firmware is; wordt op de achtergrond bekeken.
@@ -103,13 +111,22 @@ pub struct Settings {
 
 impl App {
     pub(super) fn open_settings(&mut self) {
-        self.settings = Some(Settings { page: Page::Main, row: 0, waiting: None, status: None, checking: None });
+        self.settings = Some(Settings { page: Page::Main, row: 0, first: false, waiting: None, status: None, checking: None });
         self.scroll_to_selection = true;
+    }
+
+    pub(super) fn show_device(&mut self) {
+        self.open_settings();
+        if let Some(settings) = &mut self.settings {
+            (settings.page, settings.first) = (Page::Device, true);
+        }
     }
 
     fn rows(&self, page: Page) -> Vec<Row> {
         match page {
-            Page::Main => vec![Row::Fullscreen, Row::Fps, Row::Look, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
+            Page::Main => vec![Row::Open(Page::Device), Row::Fullscreen, Row::Fps, Row::Look, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
+            Page::Device if self.measuring.is_some() || self.config.device.is_none() => Vec::new(),
+            Page::Device => (0..crate::systems::SYSTEMS.len()).map(Row::Console).chain([Row::Measure]).collect(),
             Page::Folders => {
                 let folders = (0..self.config.folders.len()).map(Row::Folder);
                 std::iter::once(Row::Root).chain(folders).chain([Row::AddFolder]).collect()
@@ -124,7 +141,7 @@ impl App {
     fn settings_back(&mut self) {
         let menu = self.rows(Page::Main);
         match &mut self.settings {
-            Some(settings) if settings.page != Page::Main => {
+            Some(settings) if settings.page != Page::Main && !settings.first => {
                 settings.row = menu.iter().position(|r| *r == Row::Open(settings.page)).unwrap_or(0);
                 settings.page = Page::Main;
             }
@@ -167,6 +184,8 @@ impl App {
                     self.check_switch_files(ctx);
                 }
             }
+            Row::Measure => self.measure(ctx),
+            Row::Console(_) => {}
             Row::Fullscreen => self.toggle_fullscreen(ctx),
             Row::Fps => {
                 self.config.fps = if self.config.fps >= 60 { 30 } else { 60 };
@@ -343,6 +362,10 @@ impl App {
     fn help(&self, page: Page) -> String {
         match page {
             Page::Main => String::new(),
+            Page::Device => {
+                let text = self.device.summary(self.config.device.as_ref().filter(|_| self.measuring.is_none()));
+                if self.measuring.is_some() { format!("{text}\nEven meten hoe snel dit apparaat is…") } else { text }
+            }
             Page::Folders => "Eigen schijf, SD-kaart, netwerk of cloud. Kies een map om het kopiëren aan te passen.".into(),
             Page::Switch => "Gebruik keys en firmware van je eigen Switch. Alles blijft op dit apparaat.\n\
                 Let op: onze kern kan nog geen commerciële games starten, ook niet met keys en firmware."
@@ -369,6 +392,7 @@ impl App {
         let codes = info.as_ref().map(|i| i.codes(self.config.buttons.get(&i.key)));
         let keys = keyboard(&self.config);
         let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let consoles = self.config.device.as_ref().map(|m| device::overview(&self.device, m)).unwrap_or_default();
         let state = |pick: fn(&Status) -> &Result<String, String>| match &settings.status {
             Some(status) => match pick(status) {
                 Ok(text) => text.clone(),
@@ -379,7 +403,8 @@ impl App {
         let (mut clicked, mut removed, mut close) = (None, None, false);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(page.title()).font(title_font(26.0)).color(look.title));
+            let title = if page == Page::Device { &self.device.name } else { page.title() };
+            ui.label(RichText::new(title).font(title_font(26.0)).color(look.title));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("Terug (B)").clicked());
         });
         if !help.is_empty() {
@@ -389,6 +414,9 @@ impl App {
         egui::ScrollArea::vertical().id_salt(page.title()).auto_shrink(false).show(ui, |ui| {
             for (i, row) in rows.iter().enumerate() {
                 let (title, value): (String, String) = match *row {
+                    Row::Open(Page::Device) => (Page::Device.title().into(), format!("{}  ›", self.device.name)),
+                    Row::Measure => ("Opnieuw meten".into(), String::new()),
+                    Row::Console(c) => consoles.get(c).map_or_else(Default::default, |(s, v)| (s.name.into(), v.text())),
                     Row::Open(page) => (page.title().into(), "›".into()),
                     Row::Fullscreen => ("Beeld (F11)".into(), if full { "volledig scherm" } else { "venster met taakbalk" }.into()),
                     Row::Fps => ("Beelden per seconde (Switch)".into(), if self.config.fps >= 60 { "hooguit 60" } else { "30, in een vast ritme" }.into()),
@@ -435,8 +463,20 @@ impl App {
                     }
                     right.x = button.left() - 14.0;
                 }
-                painter.text(rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(17.0), look.text);
-                painter.text(right, Align2::RIGHT_CENTER, value, FontId::proportional(16.0), look.muted);
+                let name = painter.text(rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(17.0), look.text);
+                let color = match row {
+                    Row::Console(c) => match consoles.get(*c).map(|(_, v)| v.level) {
+                        Some(Level::Good) => look.title,
+                        Some(Level::Impossible) => look.warn,
+                        _ => look.muted,
+                    },
+                    _ => look.muted,
+                };
+                // Past een reden niet naast de naam, dan korten we hem in.
+                let mut job = egui::text::LayoutJob::simple_singleline(value, FontId::proportional(16.0), color);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((right.x - name.right() - 20.0).max(0.0));
+                let value = painter.layout_job(job);
+                painter.galley(right - vec2(value.size().x, value.size().y / 2.0), value, color);
                 if i == selected && self.scroll_to_selection {
                     response.scroll_to_me(Some(Align::Center));
                 }

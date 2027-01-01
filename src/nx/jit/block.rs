@@ -64,11 +64,16 @@ extern "sysv64" fn interpret(cpu: &mut Cpu) -> u32 {
     }
 }
 
+/// Of de processor alles kent wat de vertaler gebruikt.
+pub fn supported() -> bool {
+    macro_rules! has { ($($f:tt),*) => { $(is_x86_feature_detected!($f))&&* } }
+    has!("avx", "fma", "bmi1", "bmi2", "lzcnt", "sse4.2")
+}
+
 impl Jit {
     /// `None` als deze processor of dit systeem het niet aankan.
     pub fn new() -> Option<Self> {
-        macro_rules! has { ($($f:tt),*) => { $(is_x86_feature_detected!($f))&&* } }
-        if !has!("avx", "fma", "bmi1", "bmi2", "lzcnt", "sse4.2") {
+        if !supported() {
             return None;
         }
         let mut exec = Exec::new(SPACE)?;

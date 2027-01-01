@@ -21,6 +21,11 @@ use cpu::Stop;
 use std::fmt;
 use std::path::PathBuf;
 
+/// Of deze processor de vertaler aankan; zonder is de kern veel te traag om mee te spelen.
+pub fn fast_cpu() -> bool {
+    jit::supported()
+}
+
 const PAGE: u64 = mem::PAGE;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
