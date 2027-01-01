@@ -55,6 +55,8 @@ pub struct Map {
 
 pub struct Display {
     slots: [Slot; 64],
+    /// De beschrijving van elke buffer zoals het programma die gaf.
+    described: [Vec<u32>; 64],
     queue: VecDeque<usize>,
     hold: u32,
     pub maps: Vec<Option<Map>>,
@@ -90,6 +92,7 @@ impl Default for Display {
     fn default() -> Self {
         Self {
             slots: [Slot::default(); 64],
+            described: std::array::from_fn(|_| Vec::new()),
             queue: VecDeque::new(),
             hold: 0,
             maps: Vec::new(),
@@ -132,9 +135,15 @@ impl Display {
         const SCREEN: [u32; 4] = [WIDTH, HEIGHT, 0, 0];
         match code {
             1 => {
-                // REQUEST_BUFFER: het programma kent zijn eigen buffers al.
-                let ok = self.slots.get(p.u32() as usize).is_some_and(|s| s.state != State::Unused);
-                out.extend([0, if ok { 0 } else { BAD_VALUE as u32 }]);
+                // REQUEST_BUFFER: geeft de beschrijving terug die het programma zelf heeft opgegeven.
+                match self.described.get(p.u32() as usize).filter(|d| !d.is_empty()) {
+                    Some(description) => {
+                        out.extend([1, description.len() as u32 * 4, 0]);
+                        out.extend(description);
+                        out.push(0);
+                    }
+                    None => out.extend([0, BAD_VALUE as u32]),
+                }
             }
             3 => {
                 let free = self.slots.iter().position(|s| s.state == State::Free);
@@ -192,15 +201,19 @@ impl Display {
             }
             0xB => {
                 self.slots = [Slot::default(); 64];
+                self.described.fill(Vec::new());
                 self.queue.clear();
                 out.push(0);
             }
             0xE => {
-                let slot = self.slots.get_mut(p.u32() as usize)?;
+                let index = p.u32() as usize;
+                let slot = self.slots.get_mut(index)?;
                 *slot = Slot::default();
+                self.described[index].clear();
                 if p.u32() != 0 {
+                    let len = p.u32() as usize;
                     p.u32();
-                    p.u32();
+                    self.described[index] = p.0.get(..len.min(0x400))?.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
                     // "GBFR", breedte, hoogte, stride, formaat, gebruik, pid, teller, 0, aantal
                     let head: Vec<u32> = (0..10).map(|_| p.u32()).collect();
                     // Rest van NvGraphicBuffer; de eerste 12 bytes (kop) zijn weggelaten.
@@ -361,5 +374,24 @@ mod tests {
             }
         }
         assert_eq!(untile(&raw, pitch, height, log2), expected);
+    }
+
+    #[test]
+    fn buffers_are_described_as_given() {
+        let send = |display: &mut Display, code, words: &[u32]| {
+            // Lege naam van de interface: vlag, lengte 0, afsluiting
+            let body: Vec<u32> = [0, 0, 0].iter().chain(words).copied().collect();
+            let raw = [body.len() as u32 * 4, 16, 0, 0].iter().chain(&body).flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+            let reply = display.transact(code, &raw).unwrap();
+            reply[16..].as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>()
+        };
+        let mut display = Display::default();
+        assert_eq!(send(&mut display, 1, &[2]), [0, BAD_VALUE as u32]);
+        let mut given: Vec<u32> = (100..191).collect();
+        given[9] = 0x51;
+        send(&mut display, 14, &[&[2, 1, 364, 0][..], &given].concat());
+        assert_eq!(send(&mut display, 1, &[2]), [&[1, 364, 0][..], &given, &[0]].concat());
+        send(&mut display, 14, &[2, 0]);
+        assert_eq!(send(&mut display, 1, &[2]), [0, BAD_VALUE as u32]);
     }
 }
