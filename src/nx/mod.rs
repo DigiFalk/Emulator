@@ -4,6 +4,7 @@ pub mod cpu;
 pub mod display;
 pub mod fp;
 mod fs;
+pub mod game;
 pub mod gpu;
 pub mod input;
 mod ipc;
@@ -13,14 +14,19 @@ pub mod mem;
 pub mod nca;
 mod services;
 pub mod simd;
+mod system;
 
 pub use display::Frame;
+pub use game::Game;
 pub use input::Pad;
 pub use kernel::{Host, Machine};
 
 use cpu::Stop;
 use std::fmt;
+use game::Start;
+use nca::Source;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Of deze processor de vertaler aankan; zonder is de kern veel te traag om mee te spelen.
 pub fn fast_cpu() -> bool {
@@ -82,7 +88,7 @@ impl Machine {
             let b = file.get(off..off + 4).ok_or(Error::BadFile("te kort"))?;
             Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
         };
-        let mut machine = Machine::new(sd, romfs(file, word(0x18)? as usize));
+        let mut machine = Machine::new(Start::default(), sd, romfs(file, word(0x18)? as usize).map(|data| Arc::new(data) as Arc<dyn Source>));
         let bss = word(0x38)?;
         for (i, perm) in kernel::SEGMENTS.into_iter().enumerate() {
             let (offset, size) = (word(0x20 + i * 8)?, word(0x24 + i * 8)?);
@@ -91,6 +97,23 @@ impl Machine {
             if offset % PAGE != 0 || total > 1 << 30 || !machine.load_segment(offset, data, total, perm) {
                 return Err(Error::BadFile("ongeldige indeling"));
             }
+        }
+        Ok(machine)
+    }
+
+    /// Zet een spel klaar. `saves` is de map voor opgeslagen voortgang van dit spel.
+    pub fn load_game(game: Game, sd: PathBuf, saves: PathBuf) -> Result<Self, Error> {
+        let mut machine = Machine::new(game.start, sd, game.romfs);
+        machine.save_to(saves);
+        let mut base = 0;
+        for (_, module) in game.modules {
+            let end = module[2].offset + module[2].size;
+            for (segment, perm) in module.into_iter().zip(kernel::SEGMENTS) {
+                if !machine.load_segment(base + segment.offset, &segment.data, segment.size, perm) {
+                    return Err(Error::BadFile("het programma past niet in het geheugen"));
+                }
+            }
+            base += end;
         }
         Ok(machine)
     }

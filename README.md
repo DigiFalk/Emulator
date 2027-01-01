@@ -5,7 +5,8 @@ Eén programma voor al je eigen game-backups, bedoeld voor handhelds met Windows
 en kiest zelf wat nodig is.
 
 **Stand van zaken:** voor Switch bouwen we een eigen kern, vanaf nul. Die draait nu eenvoudige
-zelfgemaakte programma's (`.nro`) met beeld en knoppen, **nog geen commerciële games**. Game Boy, Game Boy
+zelfgemaakte programma's (`.nro`) met beeld en knoppen. Eigen spellen (`.nsp`, `.xci`) opent hij met je eigen
+keys, maar **commerciële games zijn nog niet speelbaar**. Game Boy, Game Boy
 Color en Game Boy Advance hebben ook een eigen kern, met geluid en opgeslagen spellen. De andere consoles
 gebruiken voorlopig losse emulators ("engines"), tot ze een eigen kern hebben.
 
@@ -31,9 +32,9 @@ keys, BIOS of games. Die komen altijd van de gebruiker zelf, van eigen hardware 
 | Onderdeel | Stand |
 |---|---|
 | Processor (ARMv8: vertaler naar x86-code, met interpreter als maatstaf) | werkt; ontbreekt: crypto, verzadigend rekenen (deels), halve precisie, andere afrondingsmodi |
-| Geheugen en NRO-lader | werkt |
+| Geheugen en lader (NRO, NSO) | werkt |
 | Systeemaanroepen en threads | wat eenvoudige homebrew nodig heeft |
-| Diensten (bestanden, invoer, scherm, klok) | de basis; de rest wordt gemeld in het logboek |
+| Diensten (bestanden, invoer, scherm, klok, opgeslagen voortgang, gebruiker) | wat een spel bij het opstarten nodig heeft, behalve geluid en lettertypen; wat ontbreekt staat in het logboek |
 | Beeld dat het programma zelf tekent | werkt; het testprogramma (1280x720, elk beeldpunt door de processor) haalt 57 beelden per seconde op een servercore van 2,6 GHz, met de interpreter 5 |
 | Vast beeldritme: standaard 30 beelden per seconde, altijd even lang in beeld (`src/pacer.rs`) | werkt |
 | Laadscherm: code vooraf vertalen en beelden op voorraad | werkt |
@@ -41,7 +42,7 @@ keys, BIOS of games. Die komen altijd van de gebruiker zelf, van eigen hardware 
 | Shaders vooraf omzetten in het laadscherm | nog niet |
 | Geluid | nog niet |
 | Processorkernen tegelijk laten draaien (nu doet één kern van de pc het werk van alle Switch-kernen) | nog niet |
-| Laden van .nsp/.xci met eigen keys | nog niet |
+| Laden van .nsp/.xci met eigen keys | werkt met nagemaakte pakketten; nog niet met een echt spel getest. Kan nog niet: updates en DLC, 32-bits spellen, pakketten met weggelaten of gecomprimeerde delen |
 
 De processor wordt per instructie vergeleken met qemu (Cortex-A57, het type in de Switch). De
 testbestanden komen uit `tests/nx/build.py`; het homebrew-programma `demo.nro` uit
@@ -110,7 +111,7 @@ Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
 
 Onder **Instellingen > Switch: keys en firmware** kies je je eigen `prod.keys` en daarna je firmware, als
 zipbestand of als map met `.nca`-bestanden. Het programma controleert of ze bij elkaar passen en toont
-de versie. Alles blijft op je apparaat. De kern kan er nog geen commerciële games mee starten.
+de versie. Alles blijft op je apparaat. De kern opent er je spellen mee, maar de meeste zullen nog niet ver komen.
 
 ## Uitstraling
 

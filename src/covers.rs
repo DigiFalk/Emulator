@@ -136,7 +136,7 @@ fn find(folder: &Path, store: &Store, job: &Job) -> Option<ColorImage> {
         return None;
     }
     let file = || File::open(&job.path).ok();
-    let icon = nro_icon(file()?).or_else(|| nca::game_icon(file()?, &store.keys().ok()?).ok())?;
+    let icon = nro_icon(file()?).or_else(|| nca::game_icon(nca::from_file(file()?).ok()?, &store.keys().ok()?).ok())?;
     decode(&icon)
 }
 

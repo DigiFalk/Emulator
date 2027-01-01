@@ -9,7 +9,9 @@ use super::display::{Display, Frame};
 use super::gpu::Gpu;
 use super::input::{self, Pad};
 use super::ipc::{self, Message, Reply};
+use super::game::Start;
 use super::mem::{self, Fault, Kind, Memory, PAGE, R, W, X};
+use super::nca::Source;
 use super::services::{self, Service};
 use super::Error;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -27,7 +29,6 @@ const ALIAS_REGION: (u64, u64) = (0x4_0000_0000, 0x4_0000_0000);
 const HEAP_REGION: (u64, u64) = (0x8_0000_0000, 0x2_0000_0000);
 const TLS_BASE: u64 = 0xF_0000_0000;
 const MAIN_STACK: u64 = STACK_REGION.0 + 0x10_0000;
-const STACK_SIZE: u64 = 0x10_0000;
 /// Wat een gewoon spel op een Switch krijgt.
 const TOTAL_MEMORY: u64 = 0xCD50_0000;
 const CORES: usize = 3;
@@ -118,12 +119,18 @@ pub struct Os {
     pub messages: Event,
     queue: VecDeque<u32>,
     pub sd: PathBuf,
-    pub romfs: Option<Arc<Vec<u8>>>,
+    /// Map voor opgeslagen voortgang; homebrew heeft die niet.
+    pub saves: Option<PathBuf>,
+    /// Nummer van het programma.
+    pub program: u64,
+    pub romfs: Option<Arc<dyn Source>>,
     pub time_page: Arc<Vec<mem::Frame>>,
     pub input_pages: Arc<Vec<mem::Frame>>,
     pub styles: u32,
     pub hold_type: u64,
     pub exit: bool,
+    /// Het spel heeft nog niet gevraagd welke gebruiker er speelt.
+    pub user_waiting: bool,
     pub fatal: Option<u32>,
     started: Instant,
     /// Wat het programma vroeg en nog niet bestaat.
@@ -220,8 +227,12 @@ pub struct Machine {
     refreshes: u64,
     /// Eén op de zoveel schermverversingen laten we zien.
     show_every: u64,
-    /// Adressen waartussen de programmacode staat.
-    text: (u64, u64),
+    /// Adressen waartussen de programmacode staat, per module.
+    text: Vec<(u64, u64)>,
+    stack: u64,
+    reserved: u64,
+    /// Hoeveel daarvan in gebruik is.
+    mapped: u64,
     next_input: Instant,
     samples: u64,
 }
@@ -238,7 +249,7 @@ fn deadline(ns: u64) -> Option<Instant> {
 }
 
 impl Machine {
-    pub(super) fn new(sd: PathBuf, romfs: Option<Vec<u8>>) -> Self {
+    pub(super) fn new(start: Start, sd: PathBuf, romfs: Option<Arc<dyn Source>>) -> Self {
         let mut mem = Memory::default();
         let cpu = Cpu::default();
         let now = Instant::now();
@@ -263,12 +274,15 @@ impl Machine {
             messages: Event::new(false),
             queue: VecDeque::new(),
             sd,
-            romfs: romfs.map(Arc::new),
+            saves: None,
+            program: start.id,
+            romfs,
             time_page,
             input_pages,
             styles: 0x1F,
             hold_type: 0,
             exit: false,
+            user_waiting: true,
             fatal: None,
             started: cpu.started,
             gaps: BTreeSet::new(),
@@ -287,12 +301,15 @@ impl Machine {
             next_refresh: now + REFRESH,
             refreshes: 0,
             show_every: 1,
-            text: (0, 0),
+            text: Vec::new(),
+            stack: start.stack,
+            reserved: start.reserved,
+            mapped: 0,
             next_input: now,
             samples: 0,
         };
-        assert!(machine.mem.map(MAIN_STACK, STACK_SIZE, Kind::Stack, R | W));
-        let handle = machine.add_thread(CODE, 0, MAIN_STACK + STACK_SIZE, 0x2C, 0).expect("eerste thread");
+        assert!(machine.mem.map(MAIN_STACK, start.stack, Kind::Stack, R | W));
+        let handle = machine.add_thread(CODE, 0, MAIN_STACK + start.stack, start.priority, start.core).expect("eerste thread");
         let main = machine.threads[0].as_mut().expect("eerste thread");
         main.state = State::Ready;
         main.cpu.x[1] = handle as u64;
@@ -302,9 +319,13 @@ impl Machine {
     pub(super) fn load_segment(&mut self, offset: u64, data: &[u8], size: u64, perm: u64) -> bool {
         let kind = if perm & W != 0 { Kind::CodeMutable } else { Kind::CodeStatic };
         if perm & X != 0 {
-            self.text = (CODE + offset, CODE + offset + data.len() as u64);
+            self.text.push((CODE + offset, CODE + offset + data.len() as u64));
         }
         size == 0 || self.mem.map(CODE + offset, size, kind, perm) && self.mem.load_image(CODE + offset, data).is_ok()
+    }
+
+    pub(super) fn save_to(&mut self, dir: PathBuf) {
+        self.os.saves = Some(dir);
     }
 
     fn add_thread(&mut self, entry: u64, arg: u64, sp: u64, priority: u32, core: usize) -> Option<u32> {
@@ -355,9 +376,21 @@ impl Machine {
     }
 
     /// Vertaalt de code vooraf; te doen voor `run`. Zie `Jit::prepare`.
-    pub fn prepare(&mut self, progress: impl FnMut(f32) -> bool) {
+    pub fn prepare(&mut self, mut progress: impl FnMut(f32) -> bool) {
         if let Some(jit) = &mut self.jit {
-            jit.prepare(&mut self.mem, CODE, self.text, progress);
+            let total = self.text.iter().map(|(a, b)| b - a).sum::<u64>().max(1) as f32;
+            let (mut before, mut go) = (0, true);
+            for text in self.text.clone() {
+                let size = text.1 - text.0;
+                jit.prepare(&mut self.mem, text.0, text, |part| {
+                    go = progress((before as f32 + part * size as f32) / total);
+                    go
+                });
+                if !go {
+                    break;
+                }
+                before += size;
+            }
         }
     }
 
@@ -914,12 +947,20 @@ impl Machine {
                     INVALID_MEMORY_RANGE
                 } else {
                     for at in (x[0]..x[0] + x[1]).step_by(PAGE as usize) {
-                        let _ = self.mem.map(at, PAGE, Kind::Heap, R | W); // al aanwezig is goed
+                        // Wat er al stond blijft staan.
+                        self.mapped += if self.mem.map(at, PAGE, Kind::Heap, R | W) { PAGE } else { 0 };
                     }
                     OK
                 }
             }
             0x2D => {
+                // UnmapPhysicalMemory; tel alleen wat er echt stond
+                let inside = x[0] >= ALIAS_REGION.0 && x[0].checked_add(x[1]).is_some_and(|e| e <= ALIAS_REGION.0 + ALIAS_REGION.1);
+                if !inside || !page(x[0]) || !page(x[1]) {
+                    return Ok(self.finish(INVALID_MEMORY_RANGE, None));
+                }
+                let there = (x[0]..x[0] + x[1]).step_by(PAGE as usize).filter(|at| self.mem.is_mapped(*at, PAGE)).count() as u64;
+                self.mapped = self.mapped.saturating_sub(there * PAGE);
                 self.mem.unmap(x[0], x[1], true);
                 OK
             }
@@ -1000,7 +1041,7 @@ impl Machine {
     }
 
     fn info(&mut self, kind: u32, sub: u64) -> Result<u64, u32> {
-        let used = self.heap + STACK_SIZE + 0x100_0000;
+        let used = self.heap + self.stack + 0x100_0000;
         Ok(match kind {
             0 => CORE_MASK,
             1 => u64::MAX,
@@ -1020,8 +1061,10 @@ impl Machine {
             13 => mem::LIMIT - CODE,
             14 => STACK_REGION.0,
             15 => STACK_REGION.1,
-            16 | 17 | 28 => 0,
-            18 => 0x0100_0000_0000_1000,
+            16 => self.reserved,
+            17 => self.mapped.min(self.reserved),
+            28 => 0,
+            18 => self.os.program,
             23 => 1,
             24 => (MAX_THREADS - self.threads.iter().flatten().count()) as u64,
             25 | 0xF000_0002 => self.cpu().ticks(),

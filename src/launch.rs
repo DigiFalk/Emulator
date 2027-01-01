@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::engine::{self, Choice, Installed};
+use crate::firmware::Store;
 use crate::library::Game;
 use crate::nx::{self, Format, Frame, Machine, Pad};
 use crate::retro::{self, Keys, Sound};
@@ -25,13 +26,13 @@ pub fn choose(config: &Config, system: &System, game: &Game, installed: &Install
 }
 
 /// Waarom een game (nog) niet kan starten.
-pub fn problem(system: &System, game: &Game, choice: Option<&Choice>, installed: &Installed) -> Option<String> {
+pub fn problem(config: &Config, system: &System, game: &Game, choice: Option<&Choice>, installed: &Installed) -> Option<String> {
     if own_core(system) {
         // Niet openen als dat eerst een download zou starten.
         if game.copy_first || storage::online_only(&game.path) {
             return None;
         }
-        return if system.id == "switch" { check_switch(&game.path).err() } else { None };
+        return if system.id == "switch" { check_switch(&game.path, &config.switch_store()).err() } else { None };
     }
     choice.is_none().then(|| engine::missing_text(system, installed))
 }
@@ -40,14 +41,18 @@ pub fn own_core(system: &System) -> bool {
     system.engines.contains(&OWN_CORE)
 }
 
-fn check_switch(path: &Path) -> Result<(), String> {
+fn check_switch(path: &Path, store: &Store) -> Result<(), String> {
     let mut head = Vec::new();
     fs::File::open(path)
         .and_then(|f| f.take(0x200).read_to_end(&mut head))
         .map_err(|e| format!("Bestand is niet leesbaar: {e}"))?;
     match nx::identify(&head) {
         Some(Format::Nro) => Ok(()),
-        Some(Format::Nsp | Format::Xci) => Err("Herkend, maar onze Switch-kern kan nog geen commerciële games laden".into()),
+        // Het hele spel nalopen kost te veel tijd voor in de lijst; dat gebeurt bij het starten.
+        Some(Format::Nsp | Format::Xci) => match store.keys_file().is_file() {
+            true => Ok(()),
+            false => Err("Voeg eerst je eigen keys toe bij Instellingen > Switch: keys en firmware".into()),
+        },
         None => Err("Dit is geen geldig Switch-bestand".into()),
     }
 }
@@ -115,9 +120,37 @@ impl<F: Fn()> nx::Host for Link<F> {
     }
 }
 
-/// `sd` is de map die het programma als geheugenkaart ziet, `fps` het hoogste aantal beelden.
-pub fn start_own(path: &Path, sd: PathBuf, fps: u32, wake: impl Fn() + Send + 'static) -> Result<Session, String> {
-    check_switch(path)?;
+/// Zet een Switch-programma klaar: homebrew of een eigen spel.
+fn load_switch(path: &Path, config: &SwitchFiles) -> Result<Machine, String> {
+    let unreadable = |e: io::Error| format!("Bestand is niet leesbaar: {e}");
+    let mut head = Vec::new();
+    fs::File::open(path).and_then(|f| f.take(0x200).read_to_end(&mut head)).map_err(unreadable)?;
+    if nx::identify(&head) == Some(Format::Nro) {
+        return Machine::load_nro(&fs::read(path).map_err(unreadable)?, config.sd.clone()).map_err(|e| e.to_string());
+    }
+    let keys = config.store.keys().map_err(|e| format!("Je keys zijn niet te gebruiken: {e}"))?;
+    let file = fs::File::open(path).and_then(nx::nca::from_file).map_err(unreadable)?;
+    let game = nx::Game::open(file, &keys)?;
+    Machine::load_game(game, config.sd.clone(), config.saves.clone()).map_err(|e| e.to_string())
+}
+
+/// Waar de bestanden van de Switch op dit apparaat staan.
+pub struct SwitchFiles {
+    store: Store,
+    /// De map die het programma als geheugenkaart ziet.
+    sd: PathBuf,
+    saves: PathBuf,
+}
+
+impl SwitchFiles {
+    pub fn new(config: &Config) -> Self {
+        Self { store: config.switch_store(), sd: config.switch_sd_dir(), saves: config.saves_dir().join("switch") }
+    }
+}
+
+/// `fps` is het hoogste aantal beelden.
+pub fn start_own(path: &Path, files: SwitchFiles, fps: u32, wake: impl Fn() + Send + 'static) -> Result<Session, String> {
+    check_switch(path, &files.store)?;
     let (path, name) = (path.to_path_buf(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
     // Begrensd, zodat een programma dat eindeloos schrijft het geheugen niet vult.
     let (tx, text) = sync_channel(256);
@@ -128,9 +161,7 @@ pub fn start_own(path: &Path, sd: PathBuf, fps: u32, wake: impl Fn() + Send + 's
     let done = progress.clone();
     let result = std::thread::spawn(move || {
         let stop = link.stop.clone();
-        let file = fs::read(path).map_err(|e| format!("Bestand is niet leesbaar: {e}"))?;
-        let mut machine = Machine::load_nro(&file, sd).map_err(|e| e.to_string())?;
-        drop(file);
+        let mut machine = load_switch(&path, &files)?;
         machine.limit_fps(fps);
         // Alles wat vooraf kan gebeurt hier, zodat het spel er straks niet op hoeft te wachten.
         let start = Instant::now();

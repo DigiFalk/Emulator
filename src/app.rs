@@ -258,7 +258,7 @@ impl App {
     fn game_problem(&mut self, system: &System, game: &Game) -> Option<String> {
         if self.problem.as_ref().is_none_or(|(path, _)| *path != game.path) {
             let choice = launch::choose(&self.config, system, game, &self.installed);
-            self.problem = Some((game.path.clone(), launch::problem(system, game, choice.as_ref(), &self.installed)));
+            self.problem = Some((game.path.clone(), launch::problem(&self.config, system, game, choice.as_ref(), &self.installed)));
         }
         self.problem.as_ref().and_then(|(_, p)| p.clone())
     }
@@ -308,7 +308,7 @@ impl App {
                 let save = launch::SaveFile::new(&self.config, system, &original);
                 Ok(launch::start_retro(path, save, self.config.volume, wake))
             } else {
-                launch::start_own(path, self.config.switch_sd_dir(), fps, wake)
+                launch::start_own(path, launch::SwitchFiles::new(&self.config), fps, wake)
             };
             match session {
                 Ok(session) => {

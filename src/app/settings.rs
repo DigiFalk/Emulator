@@ -379,7 +379,7 @@ impl App {
             }
             Page::Folders => "Eigen schijf, SD-kaart, netwerk of cloud. Kies een map om het kopiëren aan te passen.".into(),
             Page::Switch => "Gebruik keys en firmware van je eigen Switch. Alles blijft op dit apparaat.\n\
-                Let op: onze kern kan nog geen commerciële games starten, ook niet met keys en firmware."
+                Let op: onze kern kan je eigen spellen openen, maar de meeste zullen nog niet ver komen."
                 .into(),
             Page::Pad => match &*self.controllers.active.lock().unwrap() {
                 Some(info) => format!("{}: kies een Switch-knop en druk daarna op de knop die je wilt gebruiken.", info.name),

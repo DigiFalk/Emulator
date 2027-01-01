@@ -3,6 +3,7 @@
 use super::ipc::{Reply, Request};
 use super::kernel::Os;
 use super::mem::Memory;
+use super::nca::Source;
 use super::services::Service;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -204,15 +205,22 @@ pub fn directory(entries: &Mutex<Vec<Vec<u8>>>, mem: &mut Memory, req: &Request)
 }
 
 /// Alleen-lezen gegevens die bij het programma horen (RomFS).
-pub fn storage(data: &[u8], mem: &mut Memory, req: &Request) -> Result<Reply, u32> {
+pub fn storage(data: &dyn Source, mem: &mut Memory, req: &Request) -> Result<Reply, u32> {
     match req.id {
         0 => {
             let (offset, size) = (req.u64(0), req.u64(8).min(req.output(0).1));
-            let end = offset.checked_add(size).filter(|e| *e <= data.len() as u64).ok_or(0x2F_5A02u32)?;
-            req.write_output(mem, 0, &data[offset as usize..end as usize]).map_err(|_| INVALID)?;
+            let end = offset.checked_add(size).filter(|e| *e <= data.size()).ok_or(0x2F_5A02u32)?;
+            let (mut at, mut addr) = (offset, req.output(0).0);
+            let mut buffer = vec![0; size.min(MAX_IO) as usize];
+            while at < end {
+                let part = &mut buffer[..(end - at).min(MAX_IO) as usize];
+                data.read_at(at, part).map_err(code)?;
+                mem.write(addr, part).map_err(|_| INVALID)?;
+                (at, addr) = (at + part.len() as u64, addr + part.len() as u64);
+            }
             Ok(Reply::default())
         }
-        4 => Ok(Reply::u64(data.len() as u64)),
+        4 => Ok(Reply::u64(data.size())),
         _ => Err(UNSUPPORTED),
     }
 }

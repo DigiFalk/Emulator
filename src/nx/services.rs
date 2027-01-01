@@ -6,7 +6,10 @@ use super::fs;
 use super::ipc::{Reply, Request};
 use super::kernel::{Event, Object, Os};
 use super::mem::Memory;
+use super::nca::Source;
+use super::system;
 use std::fs::File;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,11 +47,13 @@ pub enum Service {
     Binder,
     Nv,
     FsProxy,
-    FileSystem,
+    /// Map op dit apparaat die het programma als schijf ziet.
+    FileSystem(Arc<PathBuf>),
     File(Arc<Mutex<File>>, u32),
     Directory(Arc<Mutex<Vec<Vec<u8>>>>),
-    Storage(Arc<Vec<u8>>),
+    Storage(Arc<dyn Source>),
     Fatal,
+    System(system::Part),
 }
 
 const LANGUAGE: u64 = u64::from_le_bytes(*b"en-US\0\0\0");
@@ -58,6 +63,10 @@ const NOT_REGISTERED: u32 = 0xE15;
 const UNKNOWN_COMMAND: u32 = 0x1_BA0A;
 const BAD_MEMORY: u32 = 0xCC01;
 const NO_MESSAGE: u32 = 0x680;
+/// Talen in de volgorde van het systeem.
+const LANGUAGES: [&str; 18] = [
+    "ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR",
+];
 const DISPLAY_ID: u64 = 1;
 const LAYER_ID: u64 = 1;
 const BINDER_ID: u32 = 1;
@@ -78,8 +87,15 @@ fn open(name: &str) -> Option<Service> {
         "nvdrv" | "nvdrv:a" | "nvdrv:s" | "nvdrv:t" => Service::Nv,
         "fsp-srv" => Service::FsProxy,
         "fatal:u" => Service::Fatal,
-        _ => return None,
+        _ => return system::open(name),
     })
+}
+
+/// Een taalcode zoals het systeem hem opslaat: acht tekens in een getal.
+fn language(code: &str) -> u64 {
+    let mut raw = [0; 8];
+    raw[..code.len()].copy_from_slice(code.as_bytes());
+    u64::from_le_bytes(raw)
 }
 
 fn ok() -> Answer {
@@ -103,8 +119,9 @@ impl Service {
             Self::Vi | Self::ViDisplay | Self::ViSystem => "vi",
             Self::Binder => "binder",
             Self::Nv => "nvdrv",
-            Self::FsProxy | Self::FileSystem | Self::File(..) | Self::Directory(_) | Self::Storage(_) => "fs",
+            Self::FsProxy | Self::FileSystem(_) | Self::File(..) | Self::Directory(_) | Self::Storage(_) => "fs",
             Self::Fatal => "fatal",
+            Self::System(_) => "systeem",
         }
     }
 
@@ -113,7 +130,15 @@ impl Service {
             Self::Sm => sm(os, req),
             Self::Settings => match req.id {
                 0 => Some(Ok(Reply::u64(LANGUAGE))),
+                1 | 5 => {
+                    let list: Vec<u8> = LANGUAGES.iter().flat_map(|l| language(l).to_le_bytes()).collect();
+                    let count = (req.output(0).1 as usize / 8).min(LANGUAGES.len());
+                    Some(req.write_output(mem, 0, &list).map_err(|_| BAD_MEMORY).map(|_| Reply::u32(count as u32)))
+                }
+                2 => Some(LANGUAGES.get(req.u32(0) as usize).map(|l| Reply::u64(language(l))).ok_or(0x1_4669)),
+                3 | 6 => Some(Ok(Reply::u32(LANGUAGES.len() as u32))),
                 4 => Some(Ok(Reply::u32(2))), // regio Europa
+                8 => Some(Ok(Reply::data(&[0]))), // geen winkeldemo
                 _ => None,
             },
             Self::SystemSettings => system_settings(mem, req),
@@ -134,20 +159,23 @@ impl Service {
             Self::Binder => binder(os, mem, req),
             Self::Nv => nv(os, mem, req),
             Self::FsProxy => fs_proxy(os, req),
-            Self::FileSystem => {
-                let root = os.sd.clone();
-                Some(fs::file_system(&root, os, mem, req))
-            }
+            Self::FileSystem(root) => Some(fs::file_system(root, os, mem, req)),
             Self::File(file, mode) => Some(fs::file(file, *mode, os, mem, req)),
             Self::Directory(entries) => Some(fs::directory(entries, mem, req)),
-            Self::Storage(data) => Some(fs::storage(data, mem, req)),
+            Self::Storage(data) => Some(fs::storage(&**data, mem, req)),
+            Self::System(part) => system::call(part, os, mem, req),
             Self::Fatal => {
                 os.fatal = Some(req.u32(0));
                 Some(ok())
             }
         };
         known.unwrap_or_else(|| {
-            let kind = if let Self::Applet(kind) = self { format!(" ({kind:?})") } else { String::new() };
+            let kind = match self {
+                Self::Applet(kind) => format!(" ({kind:?})"),
+                // Alleen de naam, niet de gegevens erin.
+                Self::System(part) => format!(" ({})", format!("{part:?}").split('(').next().unwrap_or_default()),
+                _ => String::new(),
+            };
             os.missing(format!("dienst {}{kind}, opdracht {}", self.name(), req.id));
             Err(UNKNOWN_COMMAND)
         })
@@ -210,7 +238,7 @@ fn applet(kind: Applet, os: &mut Os, req: &Request) -> Option<Answer> {
         },
         (Common, 5) => Ok(Reply::data(&[0])), // draagbare stand
         (Common, 6) => Ok(Reply::u32(0)),
-        (Common, 8) => Ok(Reply::data(&[0])),
+        (Common, 8 | 50 | 55) => Ok(Reply::data(&[0])),
         (Common, 9) => Ok(Reply::data(&[1])), // in beeld
         (Common, 60) => Ok(Reply::data(&[WIDTH.to_le_bytes(), HEIGHT.to_le_bytes()].concat())),
         (Common, 61) => Ok(Reply::handle(os.event(&Event::new(false)))),
@@ -229,10 +257,21 @@ fn applet(kind: Applet, os: &mut Os, req: &Request) -> Option<Answer> {
         (Window, 1) => Ok(Reply::u64(super::kernel::PROCESS_ID)),
         (Window, 10..=12) => ok(),
         (Audio, 0..=4) => ok(),
-        (Functions, 1) => Err(0x480), // geen startparameters
+        (Functions, 1) => {
+            const CHOSEN_USER: u32 = 2;
+            if req.u32(0) == CHOSEN_USER && std::mem::take(&mut os.user_waiting) {
+                sub(system::chosen_user())
+            } else {
+                Err(system::NOTHING)
+            }
+        }
+        (Functions, 26) => Ok(Reply::data(&[64u64 << 20, 64 << 20].map(u64::to_le_bytes).concat())),
+        (Functions, 123) => Ok(Reply::data(&(-1i32).to_le_bytes())),
+        (Functions, 140 | 150 | 160) => Ok(Reply::handle(os.event(&Event::new(false)))),
+        (Functions, 141 | 151) => Err(system::NOTHING),
         (Functions, 20) => Ok(Reply::u64(0)),
         (Functions, 21) => Ok(Reply::u64(LANGUAGE)),
-        (Functions, 22 | 60 | 65 | 66 | 70 | 71 | 80 | 90 | 100..=102 | 120) => ok(),
+        (Functions, 22 | 30..=33 | 60 | 65..=68 | 70 | 71 | 80 | 90 | 100..=102 | 120) => ok(),
         (Functions, 23) => Ok(Reply::data(b"1.0.0\0\0\0\0\0\0\0\0\0\0\0")),
         (Functions, 40) => Ok(Reply::data(&[1])),
         (Functions, 50) => Ok(Reply::data(&[1; 16])),
@@ -446,17 +485,31 @@ fn nv(os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
     })
 }
 
+fn folder(path: PathBuf) -> Answer {
+    std::fs::create_dir_all(&path).map_err(|_| fs::NOT_FOUND)?;
+    sub(Service::FileSystem(Arc::new(path)))
+}
+
 fn fs_proxy(os: &mut Os, req: &Request) -> Option<Answer> {
     Some(match req.id {
         1 | 1003 | 1004 | 1006 | 1011 => ok(),
-        18 => match std::fs::create_dir_all(&os.sd) {
-            Ok(()) => sub(Service::FileSystem),
-            Err(_) => Err(fs::NOT_FOUND),
-        },
+        18 => folder(os.sd.clone()),
+        51 | 53 => {
+            // Opgeslagen voortgang: eerst de plek, dan van welk spel, welke gebruiker en welk soort.
+            let (owner, kind) = (req.u64(8), req.part::<1>(0x28)[0]);
+            let owner = if owner == 0 { os.program } else { owner };
+            let name = ["systeem", "speler", "post", "apparaat", "tijdelijk", "cache"].get(kind as usize);
+            match (&os.saves, name) {
+                (Some(root), Some(name)) => folder(root.join(format!("{owner:016x}")).join(name)),
+                _ => Err(fs::NOT_FOUND),
+            }
+        }
         200 => match &os.romfs {
             Some(data) => sub(Service::Storage(data.clone())),
             None => Err(fs::NOT_FOUND),
         },
+        // Een los updatepakket hebben we niet.
+        203 => Err(fs::NOT_FOUND),
         1005 => Ok(Reply::u32(0)),
         _ => return None,
     })

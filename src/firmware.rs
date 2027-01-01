@@ -41,7 +41,17 @@ impl Store {
     }
 
     pub fn keys(&self) -> Result<Keys, String> {
-        read_keys(&self.keys_file()).map_err(|e| if self.keys_file().exists() { e } else { "nog niet toegevoegd".into() })
+        read_keys(&self.keys_file())
+            .map(|mut keys| {
+                // Keys van losse spellen, als de gebruiker die heeft.
+                let titles = File::open(self.keys_file().with_file_name("title.keys"));
+                let mut text = Vec::new();
+                if titles.is_ok_and(|f| f.take(16 << 20).read_to_end(&mut text).is_ok()) {
+                    keys.add(&String::from_utf8_lossy(&text));
+                }
+                keys
+            })
+            .map_err(|e| if self.keys_file().exists() { e } else { "nog niet toegevoegd".into() })
     }
 
     pub fn status(&self) -> Status {
@@ -163,7 +173,7 @@ fn has_ncas(dir: &Path) -> bool {
 fn find_version(dir: &Path, keys: &Keys) -> Result<String, String> {
     let (mut readable, mut problem) = (0, None);
     for path in ncas(dir) {
-        match File::open(&path).map_err(nca::Error::from).and_then(|f| nca::firmware_version(f, keys)) {
+        match File::open(&path).and_then(nca::from_file).map_err(nca::Error::from).and_then(|f| nca::firmware_version(f, keys)) {
             Ok(Some(version)) => return Ok(version),
             Ok(None) => readable += 1,
             // Een te oude key zegt meer dan een los onleesbaar bestand.

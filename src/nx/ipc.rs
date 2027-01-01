@@ -36,7 +36,7 @@ pub enum Message {
 }
 
 impl Request {
-    fn part<const N: usize>(&self, at: usize) -> [u8; N] {
+    pub fn part<const N: usize>(&self, at: usize) -> [u8; N] {
         let mut out = [0; N];
         if let Some(from) = self.data.get(at..at + N) {
             out.copy_from_slice(from);

@@ -77,7 +77,7 @@ fn print_list(config: &Config) {
             if let Some(choice) = &choice {
                 println!("    {:?}", launch::command(config, choice, &game.path));
             }
-            if let Some(problem) = launch::problem(system, game, choice.as_ref(), &installed) {
+            if let Some(problem) = launch::problem(config, system, game, choice.as_ref(), &installed) {
                 println!("    ! {problem}");
             }
         }
