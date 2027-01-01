@@ -265,3 +265,23 @@ fn sound_matches_what_the_program_plays() {
     assert!((395..=402).contains(&turns(0)) && (38..=42).contains(&turns(1)), "{} {}", turns(0), turns(1));
     assert!(ear.0.contains("gespeeld 0 1") && ear.0.contains("stem klaar 1, op tijd 1"), "{}", ear.0);
 }
+
+/// Diensten die spellen bij het opstarten gebruiken, aangesproken via de echte libnx.
+#[test]
+fn system_services_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut machine = Machine::load_nro(include_bytes!("nx/data/system.nro"), dir.path().join("sd")).unwrap();
+    machine.set_system(Default::default(), b"true en de rest".to_vec());
+    machine.save_to(dir.path().join("saves"));
+    let mut text = String::new();
+    let result = machine.run(&AtomicBool::new(false), &mut Text(|t: &[u8]| text.push_str(std::str::from_utf8(t).unwrap())));
+    let gaps: Vec<_> = machine.gaps().collect();
+    let fonts: String = (0..6).map(|i| format!("lettertype {i}: 0, 15 bytes, true\n")).collect();
+    let want = format!(
+        "pl 0\n{fonts}alle 0 6, zelfde plek 1\nacc 0\ngebruikers 0 1\nlijst 0 1\ngekozen 0, zelfde 1\nnog eens wel\nprofiel 0 0 HRG\n\
+         voortgang 0\nschrijven 5\nvastleggen 0\ntaal 0 en-US 0 1\nnifm 0\ninternet nee\npctl 0 0 0\ncsrng 0 0 1\npsm 0 0 100\n"
+    );
+    assert_eq!(text, want, "{result:?} {gaps:?}");
+    assert!(result.is_ok() && gaps.is_empty(), "{result:?} {gaps:?}");
+    assert_eq!(std::fs::read(dir.path().join("saves/0100abcd00000000/speler/stand.bin")).unwrap(), b"vijf!");
+}

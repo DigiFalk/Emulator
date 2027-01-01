@@ -372,7 +372,7 @@ impl Nca {
     }
 }
 
-fn romfs_file(data: &dyn Source, wanted: impl Fn(&str) -> bool) -> Result<Vec<u8>, Error> {
+pub fn romfs_file(data: &dyn Source, wanted: impl Fn(&str) -> bool) -> Result<Vec<u8>, Error> {
     let small = |at: u64, size: u64| if size > MAX_FILE { Err(Error::Damaged) } else { data.bytes(at, size) };
     let head = small(0, 0x50)?;
     if u64_at(&head, 0)? != 0x50 {

@@ -10,6 +10,7 @@ use super::gpu::Gpu;
 use super::input::{self, Pad};
 use super::ipc::{self, Message, Reply};
 use super::audio::{self, Audio};
+use super::fonts::Fonts;
 use super::game::Start;
 use super::mem::{self, Fault, Kind, Memory, PAGE, R, W, X};
 use super::nca::Source;
@@ -126,6 +127,11 @@ pub struct Os {
     /// Nummer van het programma.
     pub program: u64,
     pub romfs: Option<Arc<dyn Source>>,
+    /// Pakketten uit de firmware, op nummer.
+    pub system: HashMap<u64, Arc<dyn Source>>,
+    /// Lettertype voor als de firmware er geen heeft.
+    pub font: Vec<u8>,
+    pub fonts: Option<Fonts>,
     pub time_page: Arc<Vec<mem::Frame>>,
     pub input_pages: Arc<Vec<mem::Frame>>,
     pub styles: u32,
@@ -216,6 +222,8 @@ struct Thread {
     /// Eigen handle, zoals sloten die gebruiken.
     tag: u32,
     cancelled: bool,
+    /// Door het programma zelf stilgezet.
+    paused: bool,
 }
 
 pub struct Machine {
@@ -286,6 +294,9 @@ impl Machine {
             saves: None,
             program: start.id,
             romfs,
+            system: HashMap::new(),
+            font: Vec::new(),
+            fonts: None,
             time_page,
             input_pages,
             styles: 0x1F,
@@ -334,7 +345,12 @@ impl Machine {
         size == 0 || self.mem.map(CODE + offset, size, kind, perm) && self.mem.load_image(CODE + offset, data).is_ok()
     }
 
-    pub(super) fn save_to(&mut self, dir: PathBuf) {
+    pub(super) fn system(&mut self, data: HashMap<u64, Arc<dyn Source>>, font: Vec<u8>) {
+        (self.os.system, self.os.font) = (data, font);
+    }
+
+    /// `dir` is de map voor opgeslagen voortgang.
+    pub fn save_to(&mut self, dir: PathBuf) {
         self.os.saves = Some(dir);
     }
 
@@ -356,7 +372,7 @@ impl Machine {
         cpu.x[0] = arg;
         let tag = self.os.add(Object::Thread(this.clone()));
         self.threads[slot] =
-            Some(Thread { cpu, this, state: State::Created, priority, core, mask: 1 << core, last_run: 0, tag, cancelled: false });
+            Some(Thread { cpu, this, state: State::Created, priority, core, mask: 1 << core, last_run: 0, tag, cancelled: false, paused: false });
         Some(tag)
     }
 
@@ -472,7 +488,7 @@ impl Machine {
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, t)| t.as_ref().map(|t| (slot, t)))
-                .filter(|(_, t)| t.core == core && matches!(t.state, State::Ready))
+                .filter(|(_, t)| t.core == core && !t.paused && matches!(t.state, State::Ready))
                 .min_by_key(|(_, t)| (t.priority, t.last_run))
                 .map(|(slot, _)| slot);
             if let Some(slot) = best {
@@ -987,6 +1003,17 @@ impl Machine {
                 self.mem.unmap(x[0], x[1], true);
                 OK
             }
+            0x32 => match self.thread(handle(x[0])) {
+                // SetThreadActivity
+                Some(_) if x[1] as u32 > 1 => INVALID_ENUM,
+                Some(t) if t.paused == (x[1] as u32 == 1) => INVALID_STATE,
+                Some(t) => {
+                    t.paused = x[1] as u32 == 1;
+                    OK
+                }
+                None => INVALID_HANDLE,
+            },
+            0x36 => OK, // kernen wisselen hier alleen op vaste momenten
             0x34 => {
                 // WaitForAddress(adres, soort, waarde, tijd)
                 let value = self.mem.read_u32(x[0])? as i32;
@@ -1074,7 +1101,7 @@ impl Machine {
             5 => HEAP_REGION.1,
             6 | 21 => TOTAL_MEMORY,
             7 | 22 => used.min(TOTAL_MEMORY),
-            8 => 0,
+            8 | 10 | 20 => 0,
             11 => {
                 // Willekeur per start, aangevuld met welk van de vier getallen gevraagd wordt
                 use std::hash::{BuildHasher, RandomState};

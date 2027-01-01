@@ -4,6 +4,7 @@ pub mod cpu;
 pub mod display;
 pub mod fp;
 pub mod audio;
+mod fonts;
 mod fs;
 pub mod game;
 pub mod gpu;
@@ -26,6 +27,7 @@ use cpu::Stop;
 use std::fmt;
 use game::Start;
 use nca::Source;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -100,6 +102,12 @@ impl Machine {
             }
         }
         Ok(machine)
+    }
+
+    /// Wat het systeem zelf aan spellen levert: gegevens uit de firmware van de gebruiker, op nummer,
+    /// en een lettertype voor als dat er niet bij zit.
+    pub fn set_system(&mut self, data: HashMap<u64, Arc<dyn Source>>, font: Vec<u8>) {
+        self.system(data, font);
     }
 
     /// Zet een spel klaar. `saves` is de map voor opgeslagen voortgang van dit spel.

@@ -143,7 +143,11 @@ fn load_switch(path: &Path, config: &SwitchFiles, network: Option<(Arc<Watch>, A
     }
     let keys = config.store.keys().map_err(|e| format!("Je keys zijn niet te gebruiken: {e}"))?;
     let game = nx::Game::open(file, &keys)?;
-    Machine::load_game(game, config.sd.clone(), config.saves.clone()).map_err(|e| e.to_string())
+    let mut machine = Machine::load_game(game, config.sd.clone(), config.saves.clone()).map_err(|e| e.to_string())?;
+    // Ons eigen lettertype, voor als de firmware er geen heeft.
+    let font = eframe::egui::FontDefinitions::default().font_data.remove("Ubuntu-Light").map_or_else(Vec::new, |f| (*f.font).as_ref().to_vec());
+    machine.set_system(config.store.system_data(&keys), font);
+    Ok(machine)
 }
 
 /// Waar de bestanden van de Switch op dit apparaat staan.

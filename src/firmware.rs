@@ -1,7 +1,8 @@
 //! Eigen keys en firmware van de gebruiker toevoegen en controleren.
 //! Alles blijft op dit apparaat; er gaat niets naar buiten en keys komen nooit in een logboek.
 
-use crate::nx::nca::{self, Keys};
+use crate::nx::nca::{self, Keys, Layout, Nca, Source};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -52,6 +53,16 @@ impl Store {
                 keys
             })
             .map_err(|e| if self.keys_file().exists() { e } else { "nog niet toegevoegd".into() })
+    }
+
+    /// Gegevens uit de firmware die spellen mogen opvragen, op nummer van het pakket.
+    pub fn system_data(&self, keys: &Keys) -> HashMap<u64, Arc<dyn Source>> {
+        const DATA: [u8; 2] = [4, 5];
+        let open = |path: PathBuf| {
+            let nca = Nca::open(nca::from_file(File::open(path).ok()?).ok()?, keys).ok().filter(|n| DATA.contains(&n.content()))?;
+            Some((nca.program_id(), nca.content_of(Layout::RomFs, keys, &Vec::new()).ok()??))
+        };
+        ncas(&self.firmware_dir()).into_iter().filter_map(open).collect()
     }
 
     pub fn status(&self) -> Status {
@@ -282,6 +293,11 @@ mod tests {
         assert!(store.firmware_dir().join(a).exists() && !tmp.path().join("kwaad.txt").exists());
         let status = store.status();
         assert_eq!((status.keys.unwrap().as_str(), status.firmware.unwrap().as_str()), ("in orde, tot en met generatie 16", "versie 17.0.1"));
+
+        // Spellen mogen de gegevens opvragen op het nummer van het pakket.
+        let data = store.system_data(&store.keys().unwrap());
+        assert_eq!(data.keys().collect::<Vec<_>>(), [&0x0100_0000_0000_0809]);
+        assert_eq!(&nca::romfs_file(&*data[&0x0100_0000_0000_0809], |n| n == "file").unwrap()[0x68..0x6E], b"17.0.1");
 
         // Mislukt een nieuwe poging, dan blijft de oude firmware staan.
         let folder = tmp.path().join("nieuw");

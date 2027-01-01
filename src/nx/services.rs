@@ -3,6 +3,7 @@
 use super::audio;
 use super::display::{HEIGHT, WIDTH};
 use super::gpu;
+use super::fonts;
 use super::fs;
 use super::ipc::{Reply, Request};
 use super::kernel::{Event, Object, Os};
@@ -56,6 +57,7 @@ pub enum Service {
     Fatal,
     System(system::Part),
     Audio(audio::Part),
+    Fonts,
 }
 
 const LANGUAGE: u64 = u64::from_le_bytes(*b"en-US\0\0\0");
@@ -89,7 +91,7 @@ fn open(name: &str) -> Option<Service> {
         "nvdrv" | "nvdrv:a" | "nvdrv:s" | "nvdrv:t" => Service::Nv,
         "fsp-srv" => Service::FsProxy,
         "fatal:u" => Service::Fatal,
-        _ => return system::open(name).or_else(|| audio::open(name)),
+        _ => return system::open(name).or_else(|| audio::open(name)).or_else(|| fonts::open(name)),
     })
 }
 
@@ -125,6 +127,7 @@ impl Service {
             Self::Fatal => "fatal",
             Self::System(_) => "systeem",
             Self::Audio(part) => part.name(),
+            Self::Fonts => "pl",
         }
     }
 
@@ -168,6 +171,7 @@ impl Service {
             Self::Storage(data) => Some(fs::storage(&**data, mem, req)),
             Self::System(part) => system::call(part, os, mem, req),
             Self::Audio(part) => part.call(os, mem, req),
+            Self::Fonts => fonts::call(os, mem, req),
             Self::Fatal => {
                 os.fatal = Some(req.u32(0));
                 Some(ok())
@@ -511,6 +515,14 @@ fn fs_proxy(os: &mut Os, req: &Request) -> Option<Answer> {
         200 => match &os.romfs {
             Some(data) => sub(Service::Storage(data.clone())),
             None => Err(fs::NOT_FOUND),
+        },
+        // Gegevens van het systeem zelf, uit de firmware van de gebruiker.
+        202 => match os.system.get(&req.u64(8)) {
+            Some(data) => sub(Service::Storage(data.clone())),
+            None => {
+                os.missing(format!("systeembestand {:016x} (zit in je firmware)", req.u64(8)));
+                Err(fs::NOT_FOUND)
+            }
         },
         // Een los updatepakket hebben we niet.
         203 => Err(fs::NOT_FOUND),
