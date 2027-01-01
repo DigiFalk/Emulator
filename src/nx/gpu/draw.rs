@@ -685,9 +685,7 @@ impl Painter {
         if on(0) || on(2) || on(3) || on(4) {
             return Err(if on(4) { "geometrieshader" } else if on(0) { "dubbele hoekpuntshader" } else { "tessellatie" }.into());
         }
-        if !on(1) {
-            return Err(Stop::Skip("geen hoekpuntshader"));
-        }
+        // Deel 1 is de gewone hoekpuntshader. Die staat op de chip altijd aan, wat het register ook zegt.
         let code = |n: usize| regs.addr(0x582) + u64::from(regs[0x801 + n * 0x10]);
         let vertex = self.program(mem, space, code(1), Stage::Vertex)?;
         let fragment = if on(5) { Some(self.program(mem, space, code(5), Stage::Fragment)?) } else { None };

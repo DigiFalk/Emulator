@@ -8,7 +8,7 @@ mod flow;
 use super::formats::Number;
 use super::spirv::{built_in, decoration, op, std450, storage, Builder};
 use flow::{guard, Pc};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Plekken voor constanten en beelden per deel van de tekenstraat.
 pub const CONST_SLOTS: usize = 18;
@@ -86,6 +86,10 @@ pub fn translate(stage: Stage, header: &[u32; HEADER], fetch: impl FnMut(Pc) -> 
     let mut t = Translator::new(stage, header, options);
     t.info.size = size;
     t.body(&blocks)?;
+    if !t.problems.is_empty() {
+        let list: Vec<_> = t.problems.iter().take(12).map(|((e, _), (o, pc))| format!("{e} ({o:#018x} op {pc:#x})")).collect();
+        return Err(list.join(", "));
+    }
     Ok(t.finish())
 }
 
@@ -124,6 +128,8 @@ struct Translator<'a> {
     /// Code van het huidige blok, om waarden terug te zoeken.
     block: Vec<(Pc, u64)>,
     at: usize,
+    /// Wat er niet vertaald kon worden: reden en soort instructie, met het eerste voorbeeld.
+    problems: BTreeMap<(String, u32), (u64, Pc)>,
 }
 
 /// Los opgegeven sampler: tabel en plek.
@@ -191,6 +197,7 @@ impl<'a> Translator<'a> {
             memory: 0,
             block: Vec::new(),
             at: 0,
+            problems: BTreeMap::new(),
         }
     }
 
@@ -522,7 +529,10 @@ impl<'a> Translator<'a> {
                 self.b.label(merge);
                 result
             };
-            result.map_err(|e| format!("{e} ({o:#018x} op {pc:#x})"))?;
+            // Doorgaan na een fout: dan staat in één keer in het verslag wat er allemaal ontbreekt.
+            if let Err(e) = result {
+                self.problems.entry((e, (o >> 48) as u32)).or_insert((o, pc));
+            }
         }
         Ok(())
     }
