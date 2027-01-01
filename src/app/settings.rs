@@ -77,6 +77,7 @@ impl Page {
 enum Row {
     Open(Page),
     Fullscreen,
+    View,
     Covers,
     Root,
     Folder(usize),
@@ -106,7 +107,7 @@ impl App {
 
     fn rows(&self, page: Page) -> Vec<Row> {
         match page {
-            Page::Main => vec![Row::Fullscreen, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
+            Page::Main => vec![Row::Fullscreen, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
             Page::Folders => {
                 let folders = (0..self.config.folders.len()).map(Row::Folder);
                 std::iter::once(Row::Root).chain(folders).chain([Row::AddFolder]).collect()
@@ -165,6 +166,12 @@ impl App {
                 }
             }
             Row::Fullscreen => self.toggle_fullscreen(ctx),
+            Row::View => {
+                let chosen = self.selected().map(|(_, g)| g.path);
+                self.config.carousel ^= true;
+                self.select_path(chosen);
+                self.save();
+            }
             Row::Covers => {
                 self.config.online_covers ^= true;
                 self.covers.online.store(self.config.online_covers, Ordering::Relaxed);
@@ -372,6 +379,7 @@ impl App {
                 let (title, value): (String, String) = match *row {
                     Row::Open(page) => (page.title().into(), "›".into()),
                     Row::Fullscreen => ("Beeld (F11)".into(), if full { "volledig scherm" } else { "venster met taakbalk" }.into()),
+                    Row::View => ("Weergave van games".into(), if self.config.carousel { "3D-hoesjes" } else { "tegels" }.into()),
                     Row::Covers => ("Covers van internet".into(), if self.config.online_covers { "aan" } else { "uit" }.into()),
                     Row::Root => ("Hoofdmap".into(), self.config.root.display().to_string()),
                     Row::Folder(f) => {

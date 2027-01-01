@@ -8,7 +8,7 @@ use crate::firmware::Store;
 use crate::library::Game;
 use crate::nx::nca;
 use crate::storage;
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use eframe::egui::{ColorImage, Context, TextureFilter, TextureHandle, TextureOptions};
 use online::Online;
 use std::collections::HashMap;
 use std::fs::File;
@@ -20,9 +20,12 @@ use std::sync::Arc;
 
 const EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// Groter tonen we ze nooit; scheelt veel geheugen.
-const MAX_SIDE: u32 = 384;
+const MAX_SIDE: u32 = 512;
 const MAX_FILE: u64 = 20 << 20;
-const MAX_LOADED: usize = 250;
+const MAX_LOADED: usize = 150;
+
+/// Ook scherp als een plaatje klein of schuin in beeld is.
+const SMOOTH: TextureOptions = TextureOptions { mipmap_mode: Some(TextureFilter::Linear), ..TextureOptions::LINEAR };
 
 struct Job {
     system: &'static str,
@@ -90,7 +93,7 @@ impl Covers {
         self.turn += 1;
         for (path, image) in self.ready.try_iter() {
             if let (Some(entry), Some(image)) = (self.loaded.get_mut(&path), image) {
-                entry.texture = Some(ctx.load_texture("cover", image, TextureOptions::LINEAR));
+                entry.texture = Some(ctx.load_texture("cover", image, SMOOTH));
             }
         }
         let count = self.loaded.values().filter(|e| e.texture.is_some()).count();
@@ -207,9 +210,9 @@ mod tests {
         assert_eq!(size(false), Some([8, 8]));
         assert_eq!(size(true), None);
         fs::write(tmp.path().join("Spel v1.2.png"), png(1000, 500)).unwrap();
-        assert_eq!(size(true), Some([384, 192]));
+        assert_eq!(size(true), Some([512, 256]));
         fs::write(folder.join("switch/Spel v1.2.jpg"), b"kapot").unwrap();
-        assert_eq!(size(true), Some([384, 192]), "kapot plaatje overslaan");
+        assert_eq!(size(true), Some([512, 256]), "kapot plaatje overslaan");
         fs::write(folder.join("switch/Spel v1.2.png"), png(9, 9)).unwrap();
         assert_eq!(size(true), Some([9, 9]));
         for cut in 0..nro.len() {

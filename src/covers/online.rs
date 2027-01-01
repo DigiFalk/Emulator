@@ -217,7 +217,10 @@ fn gametdb(system: &str, code: &str) -> Vec<String> {
     };
     let mut regions = vec![own];
     regions.extend(["EN", "US"].iter().filter(|r| **r != own));
-    regions.into_iter().map(|r| format!("https://art.gametdb.com/{kind}/cover/{r}/{code}.png")).collect()
+    // De grote covers van DS zijn JPEG; de kleine (coverS) zijn er als reserve.
+    let forms: &[_] = if system == "nds" { &[("cover", "jpg"), ("coverS", "png")] } else { &[("cover", "png")] };
+    let url = |(form, end): &(&str, &str), r: &str| format!("https://art.gametdb.com/{kind}/{form}/{r}/{code}.{end}");
+    forms.iter().flat_map(|f| regions.iter().map(move |r| url(f, r))).collect()
 }
 
 #[cfg(test)]

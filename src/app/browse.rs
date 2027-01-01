@@ -15,7 +15,7 @@ const GAP: f32 = 14.0;
 const MAX_RECENT: usize = 12;
 
 /// Plek van een game: console en nummer in de lijst van die console.
-type Spot = (usize, usize);
+pub(super) type Spot = (usize, usize);
 
 /// Eén rij tegels, met een kopje als er een nieuw onderdeel begint.
 struct Line {
@@ -31,7 +31,9 @@ pub struct Browse {
     /// Nummer in `SYSTEMS`; leeg toont alles.
     filter: Option<usize>,
     line: usize,
-    column: usize,
+    pub(super) column: usize,
+    /// Waar de 3D-rij nu staat; loopt soepel naar `column`.
+    pub(super) glide: f32,
     /// Hoeveel tegels er naast elkaar passen; volgt de breedte van het venster.
     columns: usize,
 }
@@ -41,7 +43,7 @@ impl App {
         self.shelves.get(SYSTEMS[system].id).map_or(&[], |s| &s.games)
     }
 
-    fn game(&self, (system, game): Spot) -> Option<&Game> {
+    pub(super) fn game(&self, (system, game): Spot) -> Option<&Game> {
         self.games_of(system).get(game)
     }
 
@@ -53,6 +55,9 @@ impl App {
     fn lines(&self) -> Vec<Line> {
         if let Some(system) = self.browse.filter {
             let all: Vec<Spot> = (0..self.games_of(system).len()).map(|g| (system, g)).collect();
+            if self.config.carousel {
+                return vec![Line { title: Some(SYSTEMS[system].name.into()), games: all, mixed: false }];
+            }
             return all.chunks(self.browse.columns.max(1)).map(|c| Line { title: None, games: c.to_vec(), mixed: false }).collect();
         }
         let platforms = self.platforms();
@@ -150,6 +155,10 @@ impl App {
         self.browse.line = self.browse.line.min(lines.len() - 1);
         self.browse.column = self.browse.column.min(lines[self.browse.line].games.len() - 1);
         let chosen = (self.browse.line, self.browse.column);
+        if self.config.carousel {
+            self.carousel_view(ui, &lines);
+            return;
+        }
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt(("games", self.browse.filter)).auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
@@ -175,6 +184,33 @@ impl App {
         self.scroll_to_selection = false;
         if let Some((line, column)) = clicked {
             (self.browse.line, self.browse.column) = (line, column);
+            self.launch(ui.ctx());
+        }
+    }
+
+    /// Eén rij hoesjes tegelijk, met de namen van de rij erboven en eronder.
+    fn carousel_view(&mut self, ui: &mut egui::Ui, lines: &[Line]) {
+        self.scroll_to_selection = false;
+        let now = self.browse.line;
+        let mut go = None;
+        let mut row = |ui: &mut egui::Ui, i: Option<usize>, arrow: &str| {
+            let title = i.and_then(|i| lines.get(i)).and_then(|l| l.title.as_deref());
+            // Ook zonder buur dezelfde hoogte, zodat de hoesjes niet verspringen.
+            let text = title.map_or(String::new(), |t| format!("{arrow}  {t}"));
+            let label = egui::Label::new(RichText::new(text).size(15.0).color(MUTED)).sense(Sense::click());
+            if ui.add_sized([ui.available_width(), 22.0], label).clicked() && title.is_some() {
+                go = i;
+            }
+        };
+        row(ui, now.checked_sub(1), "⬆");
+        let title = lines[now].title.as_deref().unwrap_or_default();
+        ui.vertical_centered(|ui| ui.label(RichText::new(title).size(20.0).strong()));
+        let space = ui.available_size() - vec2(0.0, 30.0);
+        let start = ui.allocate_ui(space, |ui| self.carousel(ui, &lines[now].games, lines[now].mixed)).inner;
+        row(ui, Some(now + 1), "⬇");
+        if let Some(line) = go {
+            (self.browse.line, self.browse.column) = (line, 0);
+        } else if start {
             self.launch(ui.ctx());
         }
     }

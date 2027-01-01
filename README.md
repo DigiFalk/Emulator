@@ -73,6 +73,9 @@ Alle games staan in één overzicht met tegels, met bovenaan een filter per plat
 zelf de kern of emulator die bij de game hoort. Losse bestanden direct in `games/` worden ook herkend
 als maar één console dat soort bestand gebruikt.
 
+Standaard staan de games als 3D-hoesjes op een rij; bladeren kan met stick, pijltjes, muiswiel of door te
+vegen. Liever tegels? **Instellingen > Weergave van games**.
+
 Engines worden gezocht in `engines/`, in `PATH` en (op Linux) bij Flatpak.
 
 ## Keys en firmware van je Switch

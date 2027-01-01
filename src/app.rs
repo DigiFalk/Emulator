@@ -1,4 +1,5 @@
 mod browse;
+mod carousel;
 mod settings;
 
 use crate::config::Config;

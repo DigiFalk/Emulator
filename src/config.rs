@@ -29,6 +29,8 @@ pub struct Config {
     pub fullscreen: bool,
     /// Hoeveel GB aan gekopieerde games we bewaren.
     pub cache_gb: u64,
+    /// Games als 3D-hoesjes op een rij in plaats van tegels.
+    pub carousel: bool,
     /// Covers ophalen van internet.
     pub online_covers: bool,
     /// Laatst gespeelde games, nieuwste eerst.
@@ -50,6 +52,7 @@ impl Default for Config {
             root: home.join("Emulator"),
             fullscreen: true,
             cache_gb: 50,
+            carousel: true,
             online_covers: true,
             folders: Vec::new(),
             recent: Vec::new(),
