@@ -456,7 +456,12 @@ impl App {
             let size = picture.resolution_vec2();
             let full = ui.max_rect();
             let scale = (full.width() / size.x).min(full.height() / size.y);
+            let points = ui.ctx().pixels_per_point();
+            let scale = if own.system == "switch" { scale } else { crate::upscale::whole_scale(scale * points) / points };
             own.area = egui::Rect::from_center_size(full.center(), size * scale);
+            // Precies op de schermpunten, anders worden de randen grijs.
+            let corner = (own.area.min.to_vec2() * points).round() / points;
+            own.area = egui::Rect::from_min_size(corner.to_pos2(), own.area.size());
             if own.system == "switch" {
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                 ui.painter().image(picture.id(), own.area, uv, Color32::WHITE);

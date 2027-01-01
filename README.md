@@ -59,7 +59,7 @@ ander bestand nodig. Ze lopen op hun eigen tempo van 60 beelden per seconde, los
 
 - **Opslaan** gaat vanzelf, naar `saves/<console>/<naam van de game>.sav`. Staat daar nog niets, dan begint het
   programma met een `.sav` of `.srm` naast de game. Die laat het zelf ongemoeid.
-- **Opschalen** staat standaard aan: het beeld vult het scherm in de juiste verhouding en doorlopende schuine
+- **Opschalen** staat standaard aan: het beeld vult het scherm in de juiste verhouding en lange schuine
   lijnen worden glad getrokken. Letters en figuurtjes blijven zoals ze getekend zijn. Uitzetten kan bij
   **Instellingen > Opschalen**; dan zie je overal de originele beeldpunten.
 - **Geluid** zet je zachter of uit bij **Instellingen > Geluid**.

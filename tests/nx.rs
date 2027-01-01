@@ -127,7 +127,7 @@ fn graphics_chip_draws_a_cube() {
     let mut watcher = Watcher { stop: &stop, left: 3, last: None };
     machine.run(&stop, &mut watcher).unwrap();
     let gaps: Vec<_> = machine.gaps().collect();
-    if gaps.iter().any(|g| g.starts_with("3D-beeld kan niet")) && std::env::var("HRG_VULKAN_NEEDED").unwrap_or_default().is_empty() {
+    if gaps.iter().any(|g| g.contains("3D-beeld kan niet")) && std::env::var("HRG_VULKAN_NEEDED").unwrap_or_default().is_empty() {
         eprintln!("overgeslagen: {gaps:?}");
         return;
     }

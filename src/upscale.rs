@@ -1,6 +1,6 @@
 //! Vergroot het beeld van oude consoles op de videochip.
 //!
-//! Aan: doorlopende schuine lijnen worden glad getrokken, in plaats van trapjes van grote blokken.
+//! Aan: lange schuine lijnen worden glad getrokken, in plaats van trapjes van grote blokken.
 //! Al het andere blijft precies zoals het getekend is; filters die elke hoek afronden maken van
 //! kleine letters en gezichten vlekken. Uit: de beeldpunten blijven blokjes, maar wel allemaal even
 //! groot, ook als het scherm geen heel aantal keer groter is.
@@ -45,6 +45,14 @@ float diff(vec3 a, vec3 b) {
 }
 bool same(vec3 a, vec3 b) { return diff(a, b) < 0.06; }
 
+// Hoe ver dezelfde kleur schuin doorloopt, tot vijf beeldpunten.
+int run(vec3 e, ivec2 way) {
+    for (int n = 1; n <= 5; n++) {
+        if (!same(e, near(way.x * n, way.y * n))) return n - 1;
+    }
+    return 5;
+}
+
 // Scherpe blokjes met een rand van precies een schermpunt.
 vec3 blocks(vec2 pos) {
     vec2 p = pos - 0.5;
@@ -73,23 +81,23 @@ void main() {
             vec2 q = vec2(dot(mid, vec2(turn_x)), dot(mid, vec2(turn_y))) + 0.5;
             vec3 f = near(1, 0), h = near(0, 1);
             if (q.x + q.y > 1.0 && !same(e, f) && !same(e, h) && same(f, h)) {
-                // Alleen een lijn die aan beide kanten doorloopt is echt schuin. Losse hoekjes horen
-                // bij de tekening: letters en figuurtjes worden onleesbaar als je die afrondt.
-                bool up = same(e, near(1, -1)), down = same(e, near(-1, 1));
+                // Alleen een lange lijn is echt schuin. Korte stukjes horen bij de tekening: letters en
+                // figuurtjes worden onleesbaar als je die afrondt.
+                int up = run(e, ivec2(1, -1)), down = run(e, ivec2(-1, 1));
                 float amount = 0.0;
                 bool line = false;
-                if (up && down) {
+                if (up + down >= 5) {
                     line = true;
                     amount = smoothstep(-soft, soft, (q.x + q.y - 1.5) * 0.7071);
-                }
-                // Treden van twee breed, en van twee hoog.
-                if (up && !down && same(e, near(-1, 0)) && same(e, near(-2, 1)) && same(e, near(2, -1)) && same(f, near(-1, 1))) {
+                } else if (up > 0 && down == 0 && same(f, near(-1, 1)) && same(e, near(-1, 0)) && same(e, near(-2, 1)) &&
+                    same(e, near(-3, 1)) && same(e, near(2, -1)) && same(e, near(3, -2))) {
+                    // Treden van twee breed, en van twee hoog.
                     line = true;
-                    amount = max(amount, smoothstep(-soft, soft, (0.5 * q.x + q.y - 1.25) * 0.8944));
-                }
-                if (down && !up && same(e, near(0, -1)) && same(e, near(1, -2)) && same(e, near(-1, 2)) && same(f, near(1, -1))) {
+                    amount = smoothstep(-soft, soft, (0.5 * q.x + q.y - 1.25) * 0.8944);
+                } else if (down > 0 && up == 0 && same(f, near(1, -1)) && same(e, near(0, -1)) && same(e, near(1, -2)) &&
+                    same(e, near(1, -3)) && same(e, near(-1, 2)) && same(e, near(-2, 3))) {
                     line = true;
-                    amount = max(amount, smoothstep(-soft, soft, (q.x + 0.5 * q.y - 1.25) * 0.8944));
+                    amount = smoothstep(-soft, soft, (q.x + 0.5 * q.y - 1.25) * 0.8944);
                 }
                 if (line) {
                     // Hier bepaalt de schuine lijn de rand, niet het blokje.
@@ -171,5 +179,25 @@ impl Upscaler {
             }
         });
         ui.painter().add(egui::PaintCallback { rect: area, callback: Arc::new(callback) });
+    }
+}
+
+/// Hoeveel schermpunten elk beeldpunt groot wordt. Scheelt het weinig, dan een heel aantal:
+/// daarmee zijn alle beeldpunten even groot en zonder grijze randjes.
+pub fn whole_scale(fit: f32) -> f32 {
+    let whole = fit.floor();
+    if whole >= 1.0 && whole / fit > 0.93 { whole } else { fit }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::whole_scale;
+
+    #[test]
+    fn scale_is_whole_when_that_costs_little() {
+        assert_eq!(whole_scale(6.25), 6.0);
+        assert_eq!(whole_scale(1600.0 / 144.0), 11.0);
+        assert_eq!(whole_scale(7.5), 7.5);
+        assert_eq!(whole_scale(0.8), 0.8);
     }
 }
