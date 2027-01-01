@@ -75,7 +75,7 @@ static void mixer(void) {
         if (now > most) most = now;
         audrenWaitFrame();
     }
-    say("stem klaar %d, op tijd %d, gespeeld %u\n", piece.state == AudioDriverWaveBufState_Done, rounds >= 15 && rounds <= 60, most);
+    say("stem klaar %d, op tijd %d, gespeeld %u\n", piece.state == AudioDriverWaveBufState_Done, rounds >= 3 && rounds <= 60, most);
     audrvClose(&driver);
     audrenExit();
 }

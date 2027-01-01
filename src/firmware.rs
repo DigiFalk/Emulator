@@ -298,6 +298,7 @@ mod tests {
         let data = store.system_data(&store.keys().unwrap());
         assert_eq!(data.keys().collect::<Vec<_>>(), [&0x0100_0000_0000_0809]);
         assert_eq!(&nca::romfs_file(&*data[&0x0100_0000_0000_0809], |n| n == "file").unwrap()[0x68..0x6E], b"17.0.1");
+        drop(data); // Windows vervangt geen map met open bestanden
 
         // Mislukt een nieuwe poging, dan blijft de oude firmware staan.
         let folder = tmp.path().join("nieuw");
