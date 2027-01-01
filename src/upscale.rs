@@ -45,12 +45,22 @@ float diff(vec3 a, vec3 b) {
 }
 bool same(vec3 a, vec3 b) { return diff(a, b) < 0.06; }
 
-// Hoe ver dezelfde kleur schuin doorloopt, tot vijf beeldpunten.
-int run(vec3 e, ivec2 way) {
+// Hoe ver de rand schuin doorloopt, tot vijf beeldpunten: aan beide kanten dezelfde kleur.
+int run(vec3 e, vec3 f, ivec2 way) {
     for (int n = 1; n <= 5; n++) {
-        if (!same(e, near(way.x * n, way.y * n))) return n - 1;
+        if (!same(e, near(way.x * n, way.y * n)) || !same(f, near(1 + way.x * n, way.y * n))) return n - 1;
     }
     return 5;
+}
+
+// Loopt de rand vijf treden lang in stappen van twee? `tall`: van twee hoog in plaats van breed.
+bool treads(vec3 e, vec3 f, bool tall) {
+    for (int n = -2; n <= 2; n++) {
+        ivec2 last = ivec2(-2 * n, n), before = last - ivec2(1, 0), after = last + ivec2(1, 0);
+        if (tall) { last = last.yx; before = before.yx; after = after.yx; }
+        if (!same(e, near(last.x, last.y)) || !same(e, near(before.x, before.y)) || !same(f, near(after.x, after.y))) return false;
+    }
+    return true;
 }
 
 // Scherpe blokjes met een rand van precies een schermpunt.
@@ -83,19 +93,17 @@ void main() {
             if (q.x + q.y > 1.0 && !same(e, f) && !same(e, h) && same(f, h)) {
                 // Alleen een lange lijn is echt schuin. Korte stukjes horen bij de tekening: letters en
                 // figuurtjes worden onleesbaar als je die afrondt.
-                int up = run(e, ivec2(1, -1)), down = run(e, ivec2(-1, 1));
+                int up = run(e, f, ivec2(1, -1)), down = run(e, f, ivec2(-1, 1));
                 float amount = 0.0;
                 bool line = false;
                 if (up + down >= 5) {
                     line = true;
                     amount = smoothstep(-soft, soft, (q.x + q.y - 1.5) * 0.7071);
-                } else if (up > 0 && down == 0 && same(f, near(-1, 1)) && same(e, near(-1, 0)) && same(e, near(-2, 1)) &&
-                    same(e, near(-3, 1)) && same(e, near(2, -1)) && same(e, near(3, -2))) {
+                } else if (treads(e, f, false)) {
                     // Treden van twee breed, en van twee hoog.
                     line = true;
                     amount = smoothstep(-soft, soft, (0.5 * q.x + q.y - 1.25) * 0.8944);
-                } else if (down > 0 && up == 0 && same(f, near(1, -1)) && same(e, near(0, -1)) && same(e, near(1, -2)) &&
-                    same(e, near(1, -3)) && same(e, near(-1, 2)) && same(e, near(-2, 3))) {
+                } else if (treads(e, f, true)) {
                     line = true;
                     amount = smoothstep(-soft, soft, (q.x + 0.5 * q.y - 1.25) * 0.8944);
                 }
@@ -197,7 +205,8 @@ mod tests {
     fn scale_is_whole_when_that_costs_little() {
         assert_eq!(whole_scale(6.25), 6.0);
         assert_eq!(whole_scale(1600.0 / 144.0), 11.0);
-        assert_eq!(whole_scale(7.5), 7.5);
+        assert_eq!(whole_scale(7.5), 7.0);
+        assert_eq!(whole_scale(5.5), 5.5);
         assert_eq!(whole_scale(0.8), 0.8);
     }
 }
