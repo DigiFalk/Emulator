@@ -81,6 +81,8 @@ enum Row {
     Open(Page),
     Fullscreen,
     Fps,
+    Upscale,
+    Volume,
     Look,
     View,
     Covers,
@@ -124,7 +126,7 @@ impl App {
 
     fn rows(&self, page: Page) -> Vec<Row> {
         match page {
-            Page::Main => vec![Row::Open(Page::Device), Row::Fullscreen, Row::Fps, Row::Look, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
+            Page::Main => vec![Row::Open(Page::Device), Row::Fullscreen, Row::Fps, Row::Upscale, Row::Volume, Row::Look, Row::View, Row::Covers, Row::Open(Page::Folders), Row::Open(Page::Switch), Row::Open(Page::Pad), Row::Open(Page::Keyboard)],
             Page::Device if self.measuring.is_some() || self.config.device.is_none() => Vec::new(),
             Page::Device => (0..crate::systems::SYSTEMS.len()).map(Row::Console).chain([Row::Measure]).collect(),
             Page::Folders => {
@@ -189,6 +191,14 @@ impl App {
             Row::Fullscreen => self.toggle_fullscreen(ctx),
             Row::Fps => {
                 self.config.fps = if self.config.fps >= 60 { 30 } else { 60 };
+                self.save();
+            }
+            Row::Upscale => {
+                self.config.upscale ^= true;
+                self.save();
+            }
+            Row::Volume => {
+                self.config.volume = if self.config.volume == 0 { 100 } else { self.config.volume.saturating_sub(20) };
                 self.save();
             }
             Row::Look => {
@@ -420,6 +430,8 @@ impl App {
                     Row::Open(page) => (page.title().into(), "›".into()),
                     Row::Fullscreen => ("Beeld (F11)".into(), if full { "volledig scherm" } else { "venster met taakbalk" }.into()),
                     Row::Fps => ("Beelden per seconde (Switch)".into(), if self.config.fps >= 60 { "hooguit 60" } else { "30, in een vast ritme" }.into()),
+                    Row::Upscale => ("Opschalen (oude consoles)".into(), if self.config.upscale { "aan: gladde randen" } else { "uit: originele beeldpunten" }.into()),
+                    Row::Volume => ("Geluid (oude consoles)".into(), if self.config.volume == 0 { "uit".into() } else { format!("{}%", self.config.volume) }),
                     Row::Look => ("Uitstraling".into(), self.config.look.name().into()),
                     Row::View => ("Weergave van games".into(), if self.config.carousel { "3D-hoesjes" } else { "tegels" }.into()),
                     Row::Covers => ("Covers van internet".into(), if self.config.online_covers { "aan" } else { "uit" }.into()),

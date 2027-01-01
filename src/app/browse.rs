@@ -329,7 +329,8 @@ impl App {
             ui.set_min_size(area);
             ui.add(egui::Label::new(RichText::new(&game.name).size(28.0).strong()).truncate());
             let runs = match choice.as_ref().and_then(|c| engine::get(c.engine)) {
-                _ if launch::own_core(system) => "eigen kern, in ontwikkeling".into(),
+                _ if system.id == "switch" => "eigen kern, in ontwikkeling".into(),
+                _ if launch::own_core(system) => "eigen kern".into(),
                 Some(engine) => format!("speelt met {}", engine.name),
                 None => "nog geen emulator gevonden".into(),
             };

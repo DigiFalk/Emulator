@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::engine::{self, Choice, Installed};
 use crate::library::Game;
 use crate::nx::{self, Format, Frame, Machine, Pad};
+use crate::retro::{self, Keys, Sound};
 use crate::storage;
 use crate::systems::{System, OWN_CORE};
 use std::fs;
@@ -30,7 +31,7 @@ pub fn problem(system: &System, game: &Game, choice: Option<&Choice>, installed:
         if game.copy_first || storage::online_only(&game.path) {
             return None;
         }
-        return check_switch(&game.path).err();
+        return if system.id == "switch" { check_switch(&game.path).err() } else { None };
     }
     choice.is_none().then(|| engine::missing_text(system, installed))
 }
@@ -138,6 +139,176 @@ pub fn start_own(path: &Path, sd: PathBuf, fps: u32, wake: impl Fn() + Send + 's
         result
     });
     Ok(Session { text, frames, progress, drift, pad, result, stop })
+}
+
+/// Oude consoles lopen altijd op hun eigen tempo van 60 beelden per seconde.
+pub const RETRO_FPS: u32 = 60;
+
+/// Waar een spel zijn voortgang bewaart.
+pub struct SaveFile {
+    path: PathBuf,
+    /// Zo noemen andere emulators hem; daar beginnen we mee als we zelf nog niets hebben.
+    others: [PathBuf; 2],
+}
+
+impl SaveFile {
+    pub fn new(config: &Config, system: &System, game: &Path) -> Self {
+        let mut name = game.file_stem().unwrap_or_default().to_os_string();
+        name.push(".sav");
+        Self { path: config.saves_dir().join(system.id).join(name), others: [game.with_extension("sav"), game.with_extension("srm")] }
+    }
+
+    /// Is er wel een bestand maar lukt het lezen niet, dan stoppen we: anders raakt het overschreven.
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        for path in std::iter::once(&self.path).chain(&self.others) {
+            match fs::read(path) {
+                Ok(data) => return Ok(Some(data)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Je opgeslagen spel is niet leesbaar: {e}\n{}", path.display())),
+            }
+        }
+        Ok(None)
+    }
+
+    fn store(&self, data: &[u8]) -> Result<(), String> {
+        let write = || {
+            fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))?;
+            let tmp = self.path.with_extension("sav.tmp");
+            fs::write(&tmp, data)?;
+            fs::rename(tmp, &self.path)
+        };
+        write().map_err(|e: io::Error| format!("Opslaan is mislukt: {e}\n{}", self.path.display()))
+    }
+}
+
+/// Start een spel voor een van de oude consoles in onze eigen kern.
+pub fn start_retro(path: &Path, save: SaveFile, volume: u32, wake: impl Fn() + Send + 'static) -> Session {
+    let (path, name) = (path.to_path_buf(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    let (tx, text) = sync_channel(256);
+    let (frames, pad, stop, drift) = (Arc::default(), Arc::default(), Arc::new(AtomicBool::new(false)), Arc::new(AtomicI32::new(0)));
+    let progress = Arc::new(AtomicU32::new(0));
+    let mut link = Link { drift: drift.clone(), text: tx, frames: Arc::clone(&frames), pad: Arc::clone(&pad), stop: stop.clone(), wake };
+    let done = progress.clone();
+    let result = std::thread::spawn(move || {
+        let old = save.load()?;
+        let mut core = retro::open(retro::read_rom(&path)?, old.as_deref())?;
+        done.store(RUNNING, Ordering::Relaxed);
+        let mut report = RetroReport::default();
+        let result = play_retro(&mut *core, &save, volume, &mut link, &mut report);
+        let _ = report.write(&name, &result);
+        result
+    });
+    Session { text, frames, progress, drift, pad, result, stop }
+}
+
+fn retro_keys(pad: &Pad) -> Keys {
+    use nx::input::button::*;
+    let map = [
+        (A, Keys::A),
+        (B | Y, Keys::B),
+        (MINUS, Keys::SELECT),
+        (PLUS, Keys::START),
+        (RIGHT, Keys::RIGHT),
+        (LEFT, Keys::LEFT),
+        (UP, Keys::UP),
+        (DOWN, Keys::DOWN),
+        (R | ZR, Keys::R),
+        (L | ZL, Keys::L),
+    ];
+    let mut keys = map.iter().filter(|(from, _)| pad.buttons & from != 0).fold(0, |all, (_, to)| all | to);
+    for (on, key) in [(pad.left[0] > 0.5, Keys::RIGHT), (pad.left[0] < -0.5, Keys::LEFT), (pad.left[1] > 0.5, Keys::UP), (pad.left[1] < -0.5, Keys::DOWN)] {
+        keys |= if on { key } else { 0 };
+    }
+    // Tegelijk links en rechts kon op het echte apparaat niet; sommige spellen raken ervan in de war.
+    for pair in [Keys::LEFT | Keys::RIGHT, Keys::UP | Keys::DOWN] {
+        if keys & pair == pair {
+            keys &= !pair;
+        }
+    }
+    Keys(keys)
+}
+
+#[derive(Default)]
+struct RetroReport {
+    frames: u64,
+    /// Beelden die te laat klaar waren.
+    late: u64,
+    /// Langste tijd die één beeld kostte.
+    slowest: Duration,
+    time: Duration,
+    sound: String,
+}
+
+impl RetroReport {
+    fn write(&self, name: &str, result: &Result<(), String>) -> io::Result<()> {
+        let text = format!(
+            "Holy Retro Grail {}\nSpel: {name}\nBeelden: {} in {:.1} s, te laat: {}\nLangste rekentijd voor een beeld: {:.1} ms (er is 16,7 ms)\nGeluid: {}\nUitkomst: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            self.frames,
+            self.time.as_secs_f64(),
+            self.late,
+            self.slowest.as_secs_f64() * 1000.0,
+            self.sound,
+            result.as_ref().map_or_else(String::as_str, |_| "goed afgesloten"),
+        );
+        let log = log_path();
+        fs::create_dir_all(log.parent().unwrap_or(Path::new(".")))?;
+        fs::write(log, text)
+    }
+}
+
+fn play_retro<F: Fn()>(core: &mut dyn retro::Core, file: &SaveFile, volume: u32, link: &mut Link<F>, report: &mut RetroReport) -> Result<(), String> {
+    use nx::Host;
+    // Zonder geluidsapparaat speelt het spel gewoon stil door.
+    let mut sound = if volume > 0 { Sound::open(volume) } else { Err("uit".into()) };
+    let colors = retro::Colors::new(core.washed());
+    let (width, height) = core.size();
+    let (mut samples, mut unsaved, mut quiet) = (Vec::new(), None, 0);
+    let start = Instant::now();
+    let mut next = start;
+    while !link.stop.load(Ordering::Relaxed) {
+        let begin = Instant::now();
+        let keys = retro_keys(&link.pad());
+        core.frame(keys);
+        samples.clear();
+        core.take_sound(&mut samples);
+        if let Ok(sound) = &mut sound {
+            sound.push(&samples);
+        }
+        link.frame(Frame { width, height, pixels: colors.convert(core.screen()) });
+        report.slowest = report.slowest.max(begin.elapsed());
+        report.frames += 1;
+        // Een spel schrijft in stukjes; pas als het een halve seconde stil is zetten we het op schijf.
+        quiet += 1;
+        if let Some(data) = core.take_save(false) {
+            (unsaved, quiet) = (Some(data), 0);
+        }
+        if quiet > 30 {
+            if let Some(data) = unsaved.take() {
+                file.store(&data)?;
+            }
+        }
+        next += Duration::from_nanos((1e9 / RETRO_FPS as f64 * (1.0 + link.drift() as f64 / 1e6)) as u64);
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            report.late += 1;
+            // Ver achter, bijvoorbeeld na slaapstand: niet gaan inhalen.
+            if now - next > Duration::from_millis(100) {
+                next = now;
+            }
+        }
+    }
+    if let Some(data) = unsaved {
+        file.store(&data)?;
+    }
+    report.time = start.elapsed();
+    report.sound = match &sound {
+        Ok(sound) => format!("aan, {} keer onderbroken", sound.gaps()),
+        Err(e) => e.clone(),
+    };
+    Ok(())
 }
 
 /// Bewaart wat er bij de laatste keer spelen gebeurde, om problemen te kunnen oplossen.

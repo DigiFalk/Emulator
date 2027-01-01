@@ -30,6 +30,10 @@ pub struct Config {
     /// Hooguit zoveel beelden per seconde, in een vast ritme: 30 of 60.
     pub fps: u32,
     pub look: LookChoice,
+    /// Beeld van oude consoles glad vergroten in plaats van losse blokjes.
+    pub upscale: bool,
+    /// Volume van onze eigen kernen, 0 tot 100.
+    pub volume: u32,
     /// Hoeveel GB aan gekopieerde games we bewaren.
     pub cache_gb: u64,
     /// Games als 3D-hoesjes op een rij in plaats van tegels.
@@ -92,6 +96,8 @@ impl Default for Config {
             fullscreen: true,
             fps: 30,
             look: LookChoice::System,
+            upscale: true,
+            volume: 100,
             cache_gb: 50,
             carousel: true,
             online_covers: true,
@@ -159,6 +165,10 @@ impl Config {
     /// Map die programma's als de geheugenkaart van de Switch zien.
     pub fn switch_sd_dir(&self) -> PathBuf {
         self.root.join("switch-sd")
+    }
+    /// Opgeslagen spellen: `saves/<console>/<bestandsnaam van de game>.sav`.
+    pub fn saves_dir(&self) -> PathBuf {
+        self.root.join("saves")
     }
     pub fn engines_dir(&self) -> PathBuf {
         self.root.join("engines")

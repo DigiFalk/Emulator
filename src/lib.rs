@@ -10,6 +10,8 @@ pub mod library;
 pub mod nx;
 pub mod pacer;
 pub mod storage;
+pub mod retro;
 pub mod systems;
+pub mod upscale;
 
 pub const NAME: &str = "Holy Retro Grail";

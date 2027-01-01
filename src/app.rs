@@ -16,6 +16,7 @@ use crate::nx::input::button;
 use crate::pacer::Pacer;
 use crate::storage;
 use crate::systems::System;
+use crate::upscale::Upscaler;
 use eframe::egui::{self, vec2, Align, Color32, FontId, Key, Layout, RichText};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,7 @@ pub struct App {
     controllers: Arc<gamepad::Shared>,
     pad: Receiver<Action>,
     device: Device,
+    upscaler: Upscaler,
     gl: Option<Arc<eframe::glow::Context>>,
     /// Meting die nog loopt; de videochip is dan al klaar.
     measuring: Option<(Measured, Receiver<u32>)>,
@@ -143,6 +145,7 @@ impl App {
             controllers,
             pad,
             device: device::detect(),
+            upscaler: Upscaler::default(),
             gl: cc.gl.clone(),
             measuring: None,
         };
@@ -275,7 +278,16 @@ impl App {
         let original = game.path.clone();
         if launch::own_core(system) {
             let ctx = ctx.clone();
-            match launch::start_own(path, self.config.switch_sd_dir(), self.config.fps, move || ctx.request_repaint()) {
+            let wake = move || ctx.request_repaint();
+            let retro = system.id != "switch";
+            let fps = if retro { launch::RETRO_FPS } else { self.config.fps };
+            let session = if retro {
+                let save = launch::SaveFile::new(&self.config, system, &original);
+                Ok(launch::start_retro(path, save, self.config.volume, wake))
+            } else {
+                launch::start_own(path, self.config.switch_sd_dir(), fps, wake)
+            };
+            match session {
                 Ok(session) => {
                     self.remember(original);
                     self.session = Some(Own {
@@ -284,7 +296,7 @@ impl App {
                         text: String::new(),
                         status: "Bezig…".into(),
                         picture: None,
-                        pacer: Pacer::new(self.config.fps),
+                        pacer: Pacer::new(fps),
                         system: system.id,
                         game,
                         running: None,
@@ -445,8 +457,12 @@ impl App {
             let full = ui.max_rect();
             let scale = (full.width() / size.x).min(full.height() / size.y);
             own.area = egui::Rect::from_center_size(full.center(), size * scale);
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter().image(picture.id(), own.area, uv, Color32::WHITE);
+            if own.system == "switch" {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(picture.id(), own.area, uv, Color32::WHITE);
+            } else {
+                self.upscaler.paint(ui, picture.id(), size, own.area, self.config.upscale);
+            }
             return;
         }
         let wait = own.running.is_none_or(|t| t.elapsed() < FIRST_PICTURE);
