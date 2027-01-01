@@ -302,7 +302,11 @@ fn applet(kind: Applet, os: &mut Os, req: &Request) -> Option<Answer> {
         (Functions, 141 | 151) => Err(system::NOTHING),
         (Functions, 20) => Ok(Reply::u64(0)),
         (Functions, 21) => Ok(Reply::u64(LANGUAGE)),
-        (Functions, 22 | 30..=33 | 60 | 65..=68 | 70 | 71 | 80 | 90 | 100..=102 | 120) => ok(),
+        (Functions, 22) => {
+            os.calls.say(&format!("\nFoutcode die het spel doorgeeft: {:#x}\n", req.u32(0)));
+            ok()
+        }
+        (Functions, 30..=33 | 60 | 65..=68 | 70 | 71 | 80 | 90 | 100..=102 | 120) => ok(),
         (Functions, 23) => Ok(Reply::data(b"1.0.0\0\0\0\0\0\0\0\0\0\0\0")),
         (Functions, 40) => Ok(Reply::data(&[1])),
         (Functions, 50) => Ok(Reply::data(&[1; 16])),
@@ -432,10 +436,11 @@ fn vi(service: &Service, os: &mut Os, mem: &mut Memory, req: &Request) -> Option
         (Service::ViDisplay, 1020 | 2021 | 2031 | 2101) => ok(),
         (Service::ViDisplay, 1102) | (Service::ViSystem, 1203) => Ok(Reply::data(&size.map(u64::to_le_bytes).concat())),
         (Service::ViDisplay, 2020 | 2030) | (Service::ViSystem, 2312) | (Service::ViSystem, 2012) => {
-            // Pakketje met daarin het nummer van de beeldwachtrij.
-            let mut parcel = [0u32; 14];
-            parcel[..4].copy_from_slice(&[0x28, 0x10, 0, 0x38]);
-            parcel[4..7].copy_from_slice(&[2, 0, BINDER_ID]);
+            // Pakketje met daarin het nummer van de beeldwachtrij. Achteraan staat een lijst met waar
+            // objecten beginnen (één, op plek 0); zonder die lijst weigert de officiële code het nummer.
+            let mut parcel = [0u32; 15];
+            parcel[..4].copy_from_slice(&[0x28, 0x10, 4, 0x38]);
+            parcel[4..7].copy_from_slice(&[2, 1, BINDER_ID]);
             parcel[10..12].copy_from_slice(&[u32::from_le_bytes(*b"disp"), u32::from_le_bytes(*b"drv\0")]);
             let raw: Vec<u8> = parcel.iter().flat_map(|w| w.to_le_bytes()).collect();
             if req.write_output(mem, 0, &raw).is_err() {
@@ -463,6 +468,7 @@ fn binder(os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
                 os.missing(format!("beeldwachtrij, opdracht {code}"));
                 return Some(Err(UNKNOWN_COMMAND));
             };
+            os.calls.add(format!("beeldwachtrij, opdracht {code}"), 0);
             if let Some(addr) = os.display.offered() {
                 os.gpu.present(mem, addr);
             }
@@ -495,6 +501,7 @@ fn nv(os: &mut Os, mem: &mut Memory, req: &Request) -> Option<Answer> {
             let extra = if req.id == 11 { req.read_input(mem, 1) } else { Ok(Vec::new()) };
             let Ok(extra) = extra else { return Some(Err(BAD_MEMORY)) };
             let status = os.gpu.ioctl(mem, &mut os.display.maps, fd, request, &mut data, &extra);
+            os.calls.add(format!("videodriver {}, opdracht {:#06x}", os.gpu.device(fd), request & 0xFFFF), status);
             if req.output(0).1 != 0 && req.write_output(mem, 0, &data).is_err() {
                 return Some(Err(BAD_MEMORY));
             }

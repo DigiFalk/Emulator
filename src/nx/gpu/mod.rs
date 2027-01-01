@@ -187,6 +187,11 @@ impl Gpu {
     }
 
     /// `extra` is de losse invoer die sommige opdrachten meekrijgen.
+    pub fn device(&self, fd: u32) -> String {
+        let device = self.devices.get((fd as usize).wrapping_sub(1)).copied().flatten();
+        device.map_or("onbekend".into(), |d| format!("{d:?}"))
+    }
+
     pub fn ioctl(&mut self, mem: &mut Memory, maps: &mut Vec<Option<Map>>, fd: u32, request: u32, data: &mut [u8], extra: &[u8]) -> u32 {
         let Some(device) = self.devices.get((fd as usize).wrapping_sub(1)).copied().flatten() else { return BAD_PARAMETER };
         let request = request & 0xFFFF;

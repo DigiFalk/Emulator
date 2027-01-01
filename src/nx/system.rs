@@ -45,6 +45,31 @@ const OFFLINE: u32 = 0x2_586E;
 pub const NOTHING: u32 = 0x480;
 const NO_NEWS: u32 = 0x1E7A;
 
+/// De tekst uit een logbericht: na 24 bytes kop volgen stukken met een soort en een lengte.
+fn log_text(packet: &[u8]) -> String {
+    const TEXT: usize = 2;
+    let mut rest = packet.get(0x18..).unwrap_or(&[]).iter().copied();
+    let mut out = Vec::new();
+    let number = |rest: &mut dyn Iterator<Item = u8>| {
+        let mut value = 0;
+        for shift in (0..28).step_by(7) {
+            let b = rest.next()? as usize;
+            value |= (b & 0x7F) << shift;
+            if b & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    };
+    while let (Some(kind), Some(len)) = (number(&mut rest), number(&mut rest)) {
+        let part: Vec<u8> = rest.by_ref().take(len).collect();
+        if kind == TEXT {
+            out.extend(part);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn open(name: &str) -> Option<Service> {
     Some(Service::System(match name {
         "lm" => Part::Log,
@@ -91,7 +116,13 @@ pub fn call(part: &Part, os: &mut Os, mem: &mut Memory, req: &Request) -> Option
     };
     Some(match (part, req.id) {
         (Part::Log, 0) => sub(Part::Logger),
-        (Part::Logger, 0 | 1) => ok(),
+        (Part::Logger, 0) => {
+            if let Ok(packet) = req.read_input(mem, 0) {
+                os.calls.say(&log_text(&packet));
+            }
+            ok()
+        }
+        (Part::Logger, 1) => ok(),
 
         (Part::Accounts, 0) => Ok(Reply::u32(1)),
         (Part::Accounts, 1) => flag(req.data.get(..16) == Some(&USER)),
@@ -174,4 +205,20 @@ pub fn call(part: &Part, os: &mut Os, mem: &mut Memory, req: &Request) -> Option
         },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_packets() {
+        let mut packet = vec![0; 0x18];
+        packet.extend([3, 1, 9, 2, 5]);
+        packet.extend(b"hallo");
+        assert_eq!(log_text(&packet), "hallo");
+        packet.truncate(0x1F);
+        assert_eq!(log_text(&packet), "ha");
+        assert_eq!(log_text(&[2; 9]) + &log_text(&[0xFF; 64]), "");
+    }
 }

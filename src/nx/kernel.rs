@@ -1014,6 +1014,10 @@ impl Machine {
                 if x[0] & 0x8000_0000 != 0 {
                     OK
                 } else {
+                    if x[2] == 4 {
+                        let code = self.mem.read_u32(x[1]).unwrap_or(0);
+                        self.os.calls.say(&format!("\nFoutcode bij het stoppen: {code:#x}\n"));
+                    }
                     return Ok(Err(Error::Break(x[0])));
                 }
             }
@@ -1123,6 +1127,10 @@ impl Machine {
             }
             _ => return Ok(Err(Error::Svc { number, pc: 0 })),
         };
+        // Wachttijd voorbij en onderbroken horen bij normaal gebruik.
+        if !matches!(result, OK | TIMED_OUT | CANCELLED) {
+            self.os.calls.add(format!("systeemaanroep {number:#04x}"), result);
+        }
         Ok(self.finish(result, second))
     }
 

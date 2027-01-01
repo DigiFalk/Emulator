@@ -1,12 +1,15 @@
 //! Verslag van wat een programma doet en waar het op wacht, om te zien wat er nog ontbreekt.
-//! Er komen nooit gegevens van het spel of van de gebruiker in, alleen namen, nummers en adressen.
+//! Er komen geen bestanden van het spel of van de gebruiker in: alleen namen, nummers, adressen en
+//! de logregels die het spel zelf schrijft.
 
 use super::kernel::{Machine, Object, State, Wait};
 use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Zoveel verschillende aanroepen tonen we, de laatste onderaan.
-const SHOWN: usize = 60;
+const SHOWN: usize = 100;
+/// Zoveel tekst van het spel zelf bewaren we, de laatste.
+const SAID: usize = 4000;
 const DEPTH: usize = 10;
 
 #[derive(Default)]
@@ -14,6 +17,7 @@ pub struct Calls {
     /// Per soort aanroep: hoe vaak, en wanneer voor het laatst.
     seen: HashMap<(String, u32), (u64, u64)>,
     turn: u64,
+    said: String,
 }
 
 impl Calls {
@@ -22,6 +26,15 @@ impl Calls {
         if self.seen.len() < 2000 || self.seen.contains_key(&(what.clone(), result)) {
             let entry = self.seen.entry((what, result)).or_default();
             *entry = (entry.0 + 1, self.turn);
+        }
+    }
+
+    /// Het spel schreef zelf iets in het logboek.
+    pub fn say(&mut self, text: &str) {
+        self.said.push_str(text);
+        if self.said.len() > SAID * 2 {
+            let from = (self.said.len() - SAID..).find(|i| self.said.is_char_boundary(*i)).unwrap_or(0);
+            self.said.drain(..from);
         }
     }
 
@@ -76,6 +89,12 @@ impl Machine {
         self.gaps().for_each(|gap| {
             let _ = writeln!(out, "Ontbreekt nog: {gap}");
         });
+        if !self.os.calls.said.is_empty() {
+            let _ = writeln!(out, "Het spel schreef zelf:");
+            self.os.calls.said.lines().filter(|l| !l.trim().is_empty()).for_each(|line| {
+                let _ = writeln!(out, "  {line}");
+            });
+        }
         let _ = writeln!(out, "Threads:");
         for slot in 0..self.threads.len() {
             let Some(thread) = &self.threads[slot] else { continue };
